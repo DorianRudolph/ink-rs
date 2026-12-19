@@ -13,10 +13,16 @@
 // limitations under the License.
 
 //! WGSL stroke renderer built on `rune-gpu` (`ink/rendering/webgpu/webgpu_renderer.{h,cc}`).
+//!
+//! Uses a dynamic-offset chunked uniform buffer pool, cached per-mesh/texture
+//! bind groups, reusable growable wet vertex/index buffers for
+//! `InProgressStroke`, cached `TextureView`s from [`RuneTextureStore`], and
+//! cached transient MSAA / depth-stencil targets in [`RuneStrokeRenderer::render_to_texture`].
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ink::brush::{BrushPaint, SelfOverlap, TextureWrap};
@@ -24,8 +30,8 @@ use ink::color::{Color as InkColor, ColorFormat, ColorSpace};
 use ink::geometry::{AffineTransform, Mesh, Point};
 use ink::rendering::{
     CoatDrawPlan, CoatDrawPlanOptions, CoatUniformParams, MAX_TEXTURE_LAYERS, STROKE_SHADER_WGSL,
-    UNIFORMS_BYTE_SIZE, Uniforms, affine_transform_linear_to_vec4,
-    affine_transform_to_mat4, get_in_progress_stroke_attribute_types_and_offsets,
+    UNIFORMS_BYTE_SIZE, Uniforms, affine_transform_linear_to_vec4, affine_transform_to_mat4,
+    get_in_progress_stroke_attribute_types_and_offsets,
     get_validated_stroke_attribute_types_and_offsets, make_coat_uniforms,
     set_packed_mesh_unpacking_transforms, set_shader_anti_aliasing_offsets,
     texture_to_layout_params,
@@ -35,10 +41,10 @@ use ink::strokes::{
     InProgressStroke, Stroke, calculate_current_animation_phase_for_brush_paint,
 };
 use rune_gpu::{
-    AddressMode, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent, BlendFactor,
-    BlendOperation, BlendState, Buffer, BufferBinding, BufferBindingType, BufferDescriptor,
-    BufferSize, BufferUsages, Color as GpuColor, ColorTargetState, ColorWrites,
+    AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
+    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent,
+    BlendFactor, BlendOperation, BlendState, Buffer, BufferBinding, BufferBindingType,
+    BufferDescriptor, BufferSize, BufferUsages, Color as GpuColor, ColorTargetState, ColorWrites,
     CommandEncoderDescriptor, CompareFunction, DepthBiasState, DepthStencilState, Device,
     ErrorFilter, Extent3d, FilterMode, FragmentState, IndexFormat, LoadOp, MipmapFilterMode,
     MultisampleState, Operations, Origin3d, PipelineCompilationOptions, PipelineLayoutDescriptor,
@@ -52,6 +58,11 @@ use rune_gpu::{
 };
 
 use crate::texture_store::RuneTextureStore;
+
+static NEXT_VERTEX_BUFFER_UID: AtomicU64 = AtomicU64::new(1);
+
+const UNIFORM_SLOTS_PER_SLAB: usize = 256;
+const MAX_CACHED_BIND_GROUPS: usize = 4096;
 
 /// Configuration options for [`RuneStrokeRenderer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,10 +89,108 @@ impl Default for RuneStrokeRendererOptions {
     }
 }
 
+/// Diagnostic allocation/cache counters exposed by [`RuneStrokeRenderer::stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuneRendererStats {
+    pub uniform_slab_count: usize,
+    pub cached_bind_group_count: usize,
+    pub bind_group_creations: u64,
+    pub wet_buffer_slot_count: usize,
+    pub wet_buffer_reallocations: u64,
+    pub transient_target_rebuilds: u64,
+}
+
 struct CachedMeshBuffers {
     device: Device,
+    vertex_uid: u64,
     vertex_buffer: Buffer,
     index_buffer: Buffer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BindGroupCacheKey {
+    uniform_slab_index: usize,
+    vertex_buffer_uid: u64,
+    layers: [(u64, AddressMode, AddressMode); MAX_TEXTURE_LAYERS],
+}
+
+struct UniformSlabPool {
+    slot_stride: usize,
+    slabs: Vec<Buffer>,
+    slab_index: usize,
+    slot_in_slab: usize,
+}
+
+impl UniformSlabPool {
+    fn new(device: &Device) -> Self {
+        let min_align = (device.limits().min_uniform_buffer_offset_alignment as usize).max(16);
+        let slot_stride = align_up(UNIFORMS_BYTE_SIZE, min_align);
+        Self {
+            slot_stride,
+            slabs: Vec::new(),
+            slab_index: 0,
+            slot_in_slab: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.slab_index = 0;
+        self.slot_in_slab = 0;
+    }
+
+    fn allocate_and_write(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        bytes: &[u8; UNIFORMS_BYTE_SIZE],
+    ) -> (usize, u32) {
+        if self.slot_in_slab >= UNIFORM_SLOTS_PER_SLAB {
+            self.slab_index += 1;
+            self.slot_in_slab = 0;
+        }
+        if self.slab_index >= self.slabs.len() {
+            let slab_bytes = (self.slot_stride * UNIFORM_SLOTS_PER_SLAB) as u64;
+            let buf = device.create_buffer(&BufferDescriptor {
+                label: Some("ink_uniform_slab"),
+                size: slab_bytes,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.slabs.push(buf);
+        }
+        let slab_idx = self.slab_index;
+        let offset = (self.slot_in_slab * self.slot_stride) as u32;
+        self.slot_in_slab += 1;
+        queue.write_buffer(&self.slabs[slab_idx], offset as u64, bytes);
+        (slab_idx, offset)
+    }
+}
+
+struct WetBufferSlot {
+    vertex_uid: u64,
+    vertex_buffer: Buffer,
+    vertex_capacity: usize,
+    index_buffer: Buffer,
+    index_capacity: usize,
+}
+
+struct CachedTransientTargets {
+    width: u32,
+    height: u32,
+    _msaa_texture: Option<Texture>,
+    msaa_view: Option<TextureView>,
+    _ds_texture: Option<Texture>,
+    ds_view: Option<TextureView>,
+}
+
+#[inline]
+fn align_up(value: usize, align: usize) -> usize {
+    let rem = value % align;
+    if rem == 0 {
+        value
+    } else {
+        value + (align - rem)
+    }
 }
 
 fn needs_srgb_output_encoding(format: TextureFormat) -> bool {
@@ -93,6 +202,21 @@ fn to_gpu_address_mode(wrap: TextureWrap) -> AddressMode {
         TextureWrap::Repeat => AddressMode::Repeat,
         TextureWrap::Mirror => AddressMode::MirrorRepeat,
         TextureWrap::Clamp => AddressMode::ClampToEdge,
+    }
+}
+
+fn upload_bytes_aligned(queue: &Queue, buffer: &Buffer, raw_data: &[u8], scratch: &mut Vec<u8>) {
+    if raw_data.is_empty() {
+        return;
+    }
+    let aligned_len = (raw_data.len() + 3) & !3;
+    if raw_data.len() == aligned_len {
+        queue.write_buffer(buffer, 0, raw_data);
+    } else {
+        scratch.clear();
+        scratch.resize(aligned_len, 0);
+        scratch[..raw_data.len()].copy_from_slice(raw_data);
+        queue.write_buffer(buffer, 0, scratch);
     }
 }
 
@@ -148,6 +272,7 @@ fn get_or_create_mesh_buffers(
     );
     let cached = Arc::new(CachedMeshBuffers {
         device: device.clone(),
+        vertex_uid: NEXT_VERTEX_BUFFER_UID.fetch_add(1, Ordering::Relaxed),
         vertex_buffer,
         index_buffer,
     });
@@ -174,6 +299,11 @@ fn make_depth_stencil_state(
 
 /// WGSL renderer for Google Ink [`Stroke`] and [`InProgressStroke`] objects
 /// using `rune-gpu`.
+///
+/// Call [`begin_frame`](Self::begin_frame) once per submitted frame when
+/// driving your own `RenderPass` so pooled uniform slabs and wet stroke buffers
+/// are reclaimed across frames. [`render_to_texture`](Self::render_to_texture)
+/// calls `begin_frame` automatically.
 pub struct RuneStrokeRenderer {
     device: Device,
     queue: Queue,
@@ -189,6 +319,15 @@ pub struct RuneStrokeRenderer {
     placeholder_texture_view: TextureView,
     default_sampler: Sampler,
     samplers: HashMap<(AddressMode, AddressMode), Sampler>,
+    uniform_pool: UniformSlabPool,
+    bind_group_cache: HashMap<BindGroupCacheKey, BindGroup>,
+    bind_group_creations: u64,
+    wet_slots: Vec<WetBufferSlot>,
+    wet_cursor: usize,
+    wet_buffer_reallocations: u64,
+    upload_scratch: Vec<u8>,
+    transient_targets: Option<CachedTransientTargets>,
+    transient_target_rebuilds: u64,
 }
 
 impl RuneStrokeRenderer {
@@ -224,7 +363,7 @@ impl RuneStrokeRenderer {
             visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
             ty: BindingType::Buffer {
                 ty: BufferBindingType::Uniform,
-                has_dynamic_offset: false,
+                has_dynamic_offset: true,
                 min_binding_size: BufferSize::new(UNIFORMS_BYTE_SIZE as u64),
             },
             count: None,
@@ -386,21 +525,16 @@ impl RuneStrokeRenderer {
                     cache: None,
                 });
 
-                let empty_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-                    label: Some("ink_clear_stencil_pipeline_layout"),
+                let clear_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                    label: Some("ink_stencil_clear_layout"),
                     bind_group_layouts: &[],
                     immediate_size: 0,
                 });
-                let clear_color_targets = [Some(ColorTargetState {
-                    format: options.color_format,
-                    blend: None,
-                    write_mask: ColorWrites::empty(),
-                })];
                 let clear_stencil_face = StencilFaceState {
                     compare: CompareFunction::Always,
-                    fail_op: StencilOperation::Zero,
-                    depth_fail_op: StencilOperation::Zero,
-                    pass_op: StencilOperation::Zero,
+                    fail_op: StencilOperation::Replace,
+                    depth_fail_op: StencilOperation::Replace,
+                    pass_op: StencilOperation::Replace,
                 };
                 let ds_clear = make_depth_stencil_state(
                     ds_fmt,
@@ -411,9 +545,14 @@ impl RuneStrokeRenderer {
                         write_mask: 0xFF,
                     },
                 );
+                let clear_color_targets = [Some(ColorTargetState {
+                    format: options.color_format,
+                    blend: None,
+                    write_mask: ColorWrites::empty(),
+                })];
                 let clear = device.create_render_pipeline(&RenderPipelineDescriptor {
-                    label: Some("ink_stroke_pipeline_clear_stencil"),
-                    layout: Some(&empty_layout),
+                    label: Some("ink_stencil_clear_pipeline"),
+                    layout: Some(&clear_layout),
                     vertex: VertexState {
                         module: &shader_module,
                         entry_point: Some("clearVertexMainWebGpu"),
@@ -504,6 +643,8 @@ impl RuneStrokeRenderer {
             default_sampler.clone(),
         );
 
+        let uniform_pool = UniformSlabPool::new(&device);
+
         Ok(Self {
             device,
             queue,
@@ -519,6 +660,15 @@ impl RuneStrokeRenderer {
             placeholder_texture_view,
             default_sampler,
             samplers,
+            uniform_pool,
+            bind_group_cache: HashMap::new(),
+            bind_group_creations: 0,
+            wet_slots: Vec::new(),
+            wet_cursor: 0,
+            wet_buffer_reallocations: 0,
+            upload_scratch: Vec::new(),
+            transient_targets: None,
+            transient_target_rebuilds: 0,
         })
     }
 
@@ -542,6 +692,32 @@ impl RuneStrokeRenderer {
         self.sample_count
     }
 
+    /// Resets per-frame cursors for the dynamic uniform slab pool and reusable
+    /// wet stroke buffer pool. Call once per submitted frame when encoding into
+    /// an external `RenderPass`.
+    pub fn begin_frame(&mut self) {
+        self.uniform_pool.reset();
+        self.wet_cursor = 0;
+    }
+
+    /// Clears the cached [`BindGroup`] entries (for example after removing a
+    /// large set of strokes from a canvas).
+    pub fn clear_bind_group_cache(&mut self) {
+        self.bind_group_cache.clear();
+    }
+
+    /// Returns diagnostic pool and cache statistics.
+    pub fn stats(&self) -> RuneRendererStats {
+        RuneRendererStats {
+            uniform_slab_count: self.uniform_pool.slabs.len(),
+            cached_bind_group_count: self.bind_group_cache.len(),
+            bind_group_creations: self.bind_group_creations,
+            wet_buffer_slot_count: self.wet_slots.len(),
+            wet_buffer_reallocations: self.wet_buffer_reallocations,
+            transient_target_rebuilds: self.transient_target_rebuilds,
+        }
+    }
+
     fn get_or_create_sampler(
         &mut self,
         address_mode_u: AddressMode,
@@ -562,6 +738,85 @@ impl RuneStrokeRenderer {
         self.samplers
             .insert((address_mode_u, address_mode_v), sampler.clone());
         sampler
+    }
+
+    fn acquire_wet_slot(
+        &mut self,
+        raw_vertex_data: &[u8],
+        raw_index_data: &[u8],
+    ) -> (u64, Buffer, Buffer) {
+        let needed_v = ((raw_vertex_data.len() + 3) & !3).max(16);
+        let needed_i = ((raw_index_data.len() + 3) & !3).max(4);
+        let idx = self.wet_cursor;
+        self.wet_cursor += 1;
+
+        if idx >= self.wet_slots.len() {
+            let v_cap = needed_v.next_power_of_two().max(4096);
+            let i_cap = needed_i.next_power_of_two().max(1024);
+            let vertex_buffer = self.device.create_buffer(&BufferDescriptor {
+                label: Some("ink_wet_vertex_buffer"),
+                size: v_cap as u64,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let index_buffer = self.device.create_buffer(&BufferDescriptor {
+                label: Some("ink_wet_index_buffer"),
+                size: i_cap as u64,
+                usage: BufferUsages::INDEX | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.wet_buffer_reallocations += 1;
+            self.wet_slots.push(WetBufferSlot {
+                vertex_uid: NEXT_VERTEX_BUFFER_UID.fetch_add(1, Ordering::Relaxed),
+                vertex_buffer,
+                vertex_capacity: v_cap,
+                index_buffer,
+                index_capacity: i_cap,
+            });
+        }
+
+        let slot = &mut self.wet_slots[idx];
+        if needed_v > slot.vertex_capacity {
+            let new_cap = needed_v.next_power_of_two().max(slot.vertex_capacity * 2);
+            slot.vertex_buffer = self.device.create_buffer(&BufferDescriptor {
+                label: Some("ink_wet_vertex_buffer"),
+                size: new_cap as u64,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            slot.vertex_capacity = new_cap;
+            slot.vertex_uid = NEXT_VERTEX_BUFFER_UID.fetch_add(1, Ordering::Relaxed);
+            self.wet_buffer_reallocations += 1;
+        }
+        if needed_i > slot.index_capacity {
+            let new_cap = needed_i.next_power_of_two().max(slot.index_capacity * 2);
+            slot.index_buffer = self.device.create_buffer(&BufferDescriptor {
+                label: Some("ink_wet_index_buffer"),
+                size: new_cap as u64,
+                usage: BufferUsages::INDEX | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            slot.index_capacity = new_cap;
+            self.wet_buffer_reallocations += 1;
+        }
+
+        upload_bytes_aligned(
+            &self.queue,
+            &slot.vertex_buffer,
+            raw_vertex_data,
+            &mut self.upload_scratch,
+        );
+        upload_bytes_aligned(
+            &self.queue,
+            &slot.index_buffer,
+            raw_index_data,
+            &mut self.upload_scratch,
+        );
+        (
+            slot.vertex_uid,
+            slot.vertex_buffer.clone(),
+            slot.index_buffer.clone(),
+        )
     }
 
     /// Clears the stencil buffer mid-render-pass before drawing a
@@ -595,26 +850,15 @@ impl RuneStrokeRenderer {
         if index_count == 0 || raw_vertex_data.is_empty() || raw_index_data.is_empty() {
             return Ok(());
         }
-        let vertex_buffer = create_and_upload_buffer(
-            &self.device,
-            &self.queue,
-            BufferUsages::STORAGE,
-            raw_vertex_data,
-            16,
-        );
-        let index_buffer = create_and_upload_buffer(
-            &self.device,
-            &self.queue,
-            BufferUsages::INDEX,
-            raw_index_data,
-            4,
-        );
+        let (vertex_uid, vertex_buffer, index_buffer) =
+            self.acquire_wet_slot(raw_vertex_data, raw_index_data);
         self.encode_mesh_draw(
             uniforms,
             paint,
             brush_size,
             first_input_pos,
             last_input_pos,
+            vertex_uid,
             &vertex_buffer,
             &index_buffer,
             index_stride,
@@ -631,6 +875,7 @@ impl RuneStrokeRenderer {
         brush_size: f32,
         first_input_pos: Point,
         last_input_pos: Point,
+        vertex_buffer_uid: u64,
         vertex_buffer: &Buffer,
         index_buffer: &Buffer,
         index_stride: usize,
@@ -645,10 +890,9 @@ impl RuneStrokeRenderer {
         }
 
         let mut final_uniforms = *uniforms;
-        let mut tex_views: [TextureView; MAX_TEXTURE_LAYERS] =
-            std::array::from_fn(|_| self.placeholder_texture_view.clone());
-        let mut samplers: [Sampler; MAX_TEXTURE_LAYERS] =
-            std::array::from_fn(|_| self.default_sampler.clone());
+        let mut layer_keys = [(0u64, AddressMode::Repeat, AddressMode::Repeat); MAX_TEXTURE_LAYERS];
+        let mut tex_views: [Option<TextureView>; MAX_TEXTURE_LAYERS] = [None, None, None, None];
+        let mut samplers: [Option<Sampler>; MAX_TEXTURE_LAYERS] = [None, None, None, None];
 
         let mut active_layers: usize = 0;
         let texture_store = self.texture_store.clone();
@@ -662,64 +906,80 @@ impl RuneStrokeRenderer {
                 if params.client_id.is_empty() {
                     continue;
                 }
-                let Some(tex) = store.get_texture(params.client_id) else {
+                let Some((view, uid)) = store.get_texture_view_and_uid(params.client_id) else {
                     continue;
                 };
+                let wrap_u = to_gpu_address_mode(params.wrap_x);
+                let wrap_v = to_gpu_address_mode(params.wrap_y);
                 final_uniforms.layers[active_layers] = params.shader_params;
-                tex_views[active_layers] = tex.create_view(&TextureViewDescriptor::default());
-                samplers[active_layers] = self.get_or_create_sampler(
-                    to_gpu_address_mode(params.wrap_x),
-                    to_gpu_address_mode(params.wrap_y),
-                );
+                layer_keys[active_layers] = (uid, wrap_u, wrap_v);
+                tex_views[active_layers] = Some(view.clone());
+                samplers[active_layers] = Some(self.get_or_create_sampler(wrap_u, wrap_v));
                 active_layers += 1;
             }
         }
         final_uniforms.texture_layer_count = active_layers as u32;
 
         let uniform_bytes = final_uniforms.to_le_bytes();
-        let uniform_buffer = create_and_upload_buffer(
-            &self.device,
-            &self.queue,
-            BufferUsages::UNIFORM,
-            &uniform_bytes,
-            UNIFORMS_BYTE_SIZE,
-        );
+        let (slab_index, dynamic_offset) =
+            self.uniform_pool
+                .allocate_and_write(&self.device, &self.queue, &uniform_bytes);
 
-        let mut bg_entries = Vec::with_capacity(2 + MAX_TEXTURE_LAYERS * 2);
-        bg_entries.push(BindGroupEntry {
-            binding: 0,
-            resource: BindingResource::Buffer(BufferBinding {
-                buffer: &uniform_buffer,
-                offset: 0,
-                size: BufferSize::new(UNIFORMS_BYTE_SIZE as u64),
-            }),
-        });
-        bg_entries.push(BindGroupEntry {
-            binding: 1,
-            resource: BindingResource::Buffer(BufferBinding {
-                buffer: vertex_buffer,
-                offset: 0,
-                size: BufferSize::new(vertex_buffer.size()),
-            }),
-        });
-        for (i, view) in tex_views.iter().enumerate() {
+        let cache_key = BindGroupCacheKey {
+            uniform_slab_index: slab_index,
+            vertex_buffer_uid,
+            layers: layer_keys,
+        };
+
+        if !self.bind_group_cache.contains_key(&cache_key) {
+            if self.bind_group_cache.len() >= MAX_CACHED_BIND_GROUPS {
+                self.bind_group_cache.clear();
+            }
+            let uniform_slab = &self.uniform_pool.slabs[slab_index];
+            let mut bg_entries = Vec::with_capacity(2 + MAX_TEXTURE_LAYERS * 2);
             bg_entries.push(BindGroupEntry {
-                binding: 2 + i as u32,
-                resource: BindingResource::TextureView(view),
+                binding: 0,
+                resource: BindingResource::Buffer(BufferBinding {
+                    buffer: uniform_slab,
+                    offset: 0,
+                    size: BufferSize::new(UNIFORMS_BYTE_SIZE as u64),
+                }),
             });
-        }
-        for (i, sampler) in samplers.iter().enumerate() {
             bg_entries.push(BindGroupEntry {
-                binding: 2 + MAX_TEXTURE_LAYERS as u32 + i as u32,
-                resource: BindingResource::Sampler(sampler),
+                binding: 1,
+                resource: BindingResource::Buffer(BufferBinding {
+                    buffer: vertex_buffer,
+                    offset: 0,
+                    size: BufferSize::new(vertex_buffer.size()),
+                }),
             });
+            for (i, view) in tex_views.iter().enumerate() {
+                bg_entries.push(BindGroupEntry {
+                    binding: 2 + i as u32,
+                    resource: BindingResource::TextureView(
+                        view.as_ref().unwrap_or(&self.placeholder_texture_view),
+                    ),
+                });
+            }
+            for (i, sampler) in samplers.iter().enumerate() {
+                bg_entries.push(BindGroupEntry {
+                    binding: 2 + MAX_TEXTURE_LAYERS as u32 + i as u32,
+                    resource: BindingResource::Sampler(
+                        sampler.as_ref().unwrap_or(&self.default_sampler),
+                    ),
+                });
+            }
+
+            let bind_group = self.device.create_bind_group(&BindGroupDescriptor {
+                label: Some("ink_stroke_bind_group"),
+                layout: &self.bind_group_layout,
+                entries: &bg_entries,
+            });
+            self.bind_group_cache.insert(cache_key, bind_group);
+            self.bind_group_creations += 1;
         }
 
-        let bind_group = self.device.create_bind_group(&BindGroupDescriptor {
-            label: Some("ink_stroke_bind_group"),
-            layout: &self.bind_group_layout,
-            entries: &bg_entries,
-        });
+        let bind_group = &self.bind_group_cache[&cache_key];
 
         if paint.self_overlap == SelfOverlap::Discard
             && let Some(discard_pipeline) = &self.pipeline_discard
@@ -730,7 +990,7 @@ impl RuneStrokeRenderer {
             render_pass.set_pipeline(&self.pipeline_normal);
         }
 
-        render_pass.set_bind_group(0, &bind_group, &[]);
+        render_pass.set_bind_group(0, bind_group, &[dynamic_offset]);
         let index_format = if index_stride == 2 {
             IndexFormat::Uint16
         } else {
@@ -816,20 +1076,8 @@ impl RuneStrokeRenderer {
                 continue;
             };
 
-            let vertex_buffer = create_and_upload_buffer(
-                &self.device,
-                &self.queue,
-                BufferUsages::STORAGE,
-                raw_vertex_data,
-                16,
-            );
-            let index_buffer = create_and_upload_buffer(
-                &self.device,
-                &self.queue,
-                BufferUsages::INDEX,
-                raw_index_data,
-                4,
-            );
+            let (vertex_uid, vertex_buffer, index_buffer) =
+                self.acquire_wet_slot(raw_vertex_data, raw_index_data);
             let index_count = mesh.triangle_count() * 3;
 
             if plan.use_discard_stencil() {
@@ -843,6 +1091,7 @@ impl RuneStrokeRenderer {
                     brush.size(),
                     first_pos,
                     last_pos,
+                    vertex_uid,
                     &vertex_buffer,
                     &index_buffer,
                     mesh.index_stride(),
@@ -946,6 +1195,7 @@ impl RuneStrokeRenderer {
                         brush.size(),
                         first_pos,
                         last_pos,
+                        buffers.vertex_uid,
                         &buffers.vertex_buffer,
                         &buffers.index_buffer,
                         mesh.index_stride() as usize,
@@ -958,21 +1208,98 @@ impl RuneStrokeRenderer {
         Ok(())
     }
 
+    fn ensure_transient_targets(&mut self, width: u32, height: u32) {
+        let needs_rebuild = match &self.transient_targets {
+            Some(t) => t.width != width || t.height != height,
+            None => true,
+        };
+        if !needs_rebuild {
+            return;
+        }
+        let effective_sample_count = self.sample_count.unwrap_or(1);
+        let (msaa_texture, msaa_view) = if effective_sample_count > 1 {
+            let msaa_tex = self.device.create_texture(&TextureDescriptor {
+                label: Some("ink_msaa_color"),
+                size: Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: effective_sample_count,
+                dimension: TextureDimension::D2,
+                format: self.color_format,
+                usage: TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[self.color_format],
+            });
+            let view = msaa_tex.create_view(&TextureViewDescriptor {
+                format: Some(self.color_format),
+                ..TextureViewDescriptor::default()
+            });
+            (Some(msaa_tex), Some(view))
+        } else {
+            (None, None)
+        };
+
+        let (ds_texture, ds_view) = if let Some(ds_fmt) = self.depth_stencil_format {
+            let ds_tex = self.device.create_texture(&TextureDescriptor {
+                label: Some("ink_depth_stencil"),
+                size: Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: effective_sample_count,
+                dimension: TextureDimension::D2,
+                format: ds_fmt,
+                usage: TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let view = ds_tex.create_view(&TextureViewDescriptor::default());
+            (Some(ds_tex), Some(view))
+        } else {
+            (None, None)
+        };
+
+        self.transient_targets = Some(CachedTransientTargets {
+            width,
+            height,
+            _msaa_texture: msaa_texture,
+            msaa_view,
+            _ds_texture: ds_texture,
+            ds_view,
+        });
+        self.transient_target_rebuilds += 1;
+    }
+
     /// Executes a complete clear + render pass + queue submit into
-    /// `target_texture`, managing transient MSAA and depth/stencil textures as
-    /// configured on this renderer.
+    /// `target_texture`, reusing cached transient MSAA and depth/stencil
+    /// textures across calls with matching dimensions.
     pub fn render_to_texture(
         &mut self,
         target_texture: &Texture,
         clear_color: InkColor,
         draw_fn: impl FnOnce(&mut Self, &mut RenderPass<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
+        self.begin_frame();
+
         let width = target_texture.width();
         let height = target_texture.height();
+        self.ensure_transient_targets(width, height);
+
         let color_view = target_texture.create_view(&TextureViewDescriptor {
             format: Some(self.color_format),
             ..TextureViewDescriptor::default()
         });
+        let msaa_view = self
+            .transient_targets
+            .as_ref()
+            .and_then(|t| t.msaa_view.clone());
+        let ds_view = self
+            .transient_targets
+            .as_ref()
+            .and_then(|t| t.ds_view.clone());
 
         let srgb_clear = clear_color.in_color_space(ColorSpace::Srgb);
         let clear_value = if needs_srgb_output_encoding(self.color_format) {
@@ -998,48 +1325,6 @@ impl RuneStrokeRenderer {
                 a: rgba.a as f64,
             }
         };
-
-        let effective_sample_count = self.sample_count.unwrap_or(1);
-        let msaa_view = if effective_sample_count > 1 {
-            let msaa_tex = self.device.create_texture(&TextureDescriptor {
-                label: Some("ink_msaa_color"),
-                size: Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: effective_sample_count,
-                dimension: TextureDimension::D2,
-                format: self.color_format,
-                usage: TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[self.color_format],
-            });
-            Some(msaa_tex.create_view(&TextureViewDescriptor {
-                format: Some(self.color_format),
-                ..TextureViewDescriptor::default()
-            }))
-        } else {
-            None
-        };
-
-        let ds_view = self.depth_stencil_format.map(|ds_fmt| {
-            let ds_tex = self.device.create_texture(&TextureDescriptor {
-                label: Some("ink_depth_stencil"),
-                size: Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: effective_sample_count,
-                dimension: TextureDimension::D2,
-                format: ds_fmt,
-                usage: TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            });
-            ds_tex.create_view(&TextureViewDescriptor::default())
-        });
 
         let mut encoder = self
             .device

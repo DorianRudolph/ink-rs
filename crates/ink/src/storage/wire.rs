@@ -73,6 +73,10 @@ impl ProtoWriter {
         self.buf
     }
 
+    pub fn write_raw_bytes(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.buf
     }
@@ -216,6 +220,21 @@ impl<'a> ProtoReader<'a> {
     #[inline]
     pub fn is_eof(&self) -> bool {
         self.pos >= self.data.len()
+    }
+
+    #[inline]
+    pub fn remaining_bytes(&self) -> &'a [u8] {
+        &self.data[self.pos..]
+    }
+
+    #[inline]
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
+    pub fn slice_from(&self, start: usize) -> &'a [u8] {
+        &self.data[start..self.pos]
     }
 
     #[inline]

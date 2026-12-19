@@ -16,21 +16,35 @@
 //! (`ink/strokes/internal/stroke_segmentation.{h,cc}`).
 
 use crate::geometry::distance::distance_triangle_triangle;
-use crate::geometry::intersects::intersects_rect_rect;
 use crate::geometry::partitioned_mesh::MutableMeshGroup;
-use crate::geometry::{AffineTransform, Envelope, MutableMesh, PartitionedMesh, Point, Triangle};
+use crate::geometry::static_rtree::StaticRTree;
+use crate::geometry::{
+    AffineTransform, Envelope, MutableMesh, PartitionedMesh, Point, Rect, Triangle,
+};
 
 use super::stroke_vertex::{CustomPackingArray, StrokeVertex};
 
 struct ConnectedComponents {
     parent: Vec<u32>,
+    num_components: usize,
 }
 
 impl ConnectedComponents {
     fn new(num_vertices: usize) -> Self {
         Self {
             parent: (0..num_vertices as u32).collect(),
+            num_components: num_vertices,
         }
+    }
+
+    #[inline]
+    fn component_count(&self) -> usize {
+        self.num_components
+    }
+
+    #[inline]
+    fn are_connected(&mut self, i: u32, j: u32) -> bool {
+        self.root(i) == self.root(j)
     }
 
     fn union(&mut self, i: u32, j: u32) {
@@ -38,8 +52,10 @@ impl ConnectedComponents {
         let root_j = self.root(j);
         if root_i < root_j {
             self.parent[root_j as usize] = root_i;
+            self.num_components -= 1;
         } else if root_j < root_i {
             self.parent[root_i as usize] = root_j;
+            self.num_components -= 1;
         }
     }
 
@@ -107,50 +123,75 @@ fn connect_by_triangles(shape: &PartitionedMesh, components: &mut ConnectedCompo
     }
 }
 
+struct TransformedTriangle {
+    triangle: Triangle,
+    bounds: Rect,
+    rep_vertex: u32,
+}
+
 fn connect_by_spatial_proximity(
     shape: &PartitionedMesh,
     vertices: &[Point],
     tolerance: f32,
     components: &mut ConnectedComponents,
 ) {
-    if tolerance < 0.0 {
+    if tolerance < 0.0 || components.component_count() <= 1 {
         return;
     }
 
     let meshes = shape.meshes();
-    let mut offset_i = 0u32;
-    for m_i in 0..meshes.len() {
-        for t_i in 0..meshes[m_i].triangle_count() {
-            let idx_i = meshes[m_i].triangle_indices(t_i);
-            let tri_i = Triangle::new(
-                vertices[(offset_i + idx_i[0]) as usize],
-                vertices[(offset_i + idx_i[1]) as usize],
-                vertices[(offset_i + idx_i[2]) as usize],
+    let total_tris: usize = meshes.iter().map(|m| m.triangle_count() as usize).sum();
+    if total_tris <= 1 {
+        return;
+    }
+
+    let mut tris = Vec::with_capacity(total_tris);
+    let mut offset = 0u32;
+    for mesh in meshes {
+        for t in 0..mesh.triangle_count() {
+            let idx = mesh.triangle_indices(t);
+            let tri = Triangle::new(
+                vertices[(offset + idx[0]) as usize],
+                vertices[(offset + idx[1]) as usize],
+                vertices[(offset + idx[2]) as usize],
             );
-            let mut bounds_i = Envelope::from_triangle(tri_i).as_rect().unwrap();
-            bounds_i.offset(tolerance);
-            let mut offset_j = offset_i;
-            for (rel_m, mesh_j) in meshes[m_i..].iter().enumerate() {
-                let start_t_j = if rel_m == 0 { t_i + 1 } else { 0 };
-                for t_j in start_t_j..mesh_j.triangle_count() {
-                    let idx_j = mesh_j.triangle_indices(t_j);
-                    let tri_j = Triangle::new(
-                        vertices[(offset_j + idx_j[0]) as usize],
-                        vertices[(offset_j + idx_j[1]) as usize],
-                        vertices[(offset_j + idx_j[2]) as usize],
-                    );
-                    let bounds_j = Envelope::from_triangle(tri_j).as_rect().unwrap();
-                    if !intersects_rect_rect(&bounds_i, &bounds_j) {
-                        continue;
-                    }
-                    if distance_triangle_triangle(tri_i, tri_j) <= tolerance {
-                        components.union(offset_i + idx_i[0], offset_j + idx_j[0]);
-                    }
-                }
-                offset_j += mesh_j.vertex_count();
+            if let Some(bounds) = Envelope::from_triangle(tri).as_rect() {
+                tris.push(TransformedTriangle {
+                    triangle: tri,
+                    bounds,
+                    rep_vertex: offset + idx[0],
+                });
             }
         }
-        offset_i += meshes[m_i].vertex_count();
+        offset += mesh.vertex_count();
+    }
+
+    if tris.len() <= 1 {
+        return;
+    }
+
+    let rtree = StaticRTree::<usize>::new((0..tris.len()).collect(), |&idx| tris[idx].bounds);
+    for i in 0..tris.len() {
+        if components.component_count() <= 1 {
+            break;
+        }
+        let mut query_bounds = tris[i].bounds;
+        query_bounds.offset(tolerance);
+        let tri_i = tris[i].triangle;
+        let rep_i = tris[i].rep_vertex;
+        rtree.visit_intersected_elements(&query_bounds, |&j| {
+            if j <= i {
+                return true;
+            }
+            let rep_j = tris[j].rep_vertex;
+            if components.are_connected(rep_i, rep_j) {
+                return true;
+            }
+            if distance_triangle_triangle(tri_i, tris[j].triangle) <= tolerance {
+                components.union(rep_i, rep_j);
+            }
+            components.component_count() > 1
+        });
     }
 }
 

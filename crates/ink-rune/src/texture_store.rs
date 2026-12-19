@@ -15,12 +15,16 @@
 //! Texture store for `RuneStrokeRenderer` (`ink/rendering/webgpu/webgpu_renderer.{h,cc}`).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ink::rendering::premultiply_srgb_rgba8;
 use rune_gpu::{
     Device, Extent3d, Origin3d, Queue, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture,
-    TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+    TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
+    TextureViewDescriptor,
 };
+
+static NEXT_TEXTURE_UID: AtomicU64 = AtomicU64::new(1);
 
 /// Alpha premultiplication format of uploaded pixel data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,11 +35,17 @@ pub enum AlphaType {
     Premultiplied,
 }
 
+struct StoredTexture {
+    uid: u64,
+    texture: Texture,
+    view: TextureView,
+}
+
 /// Maps client texture IDs from `BrushPaint` texture layers to uploaded GPU
-/// textures.
+/// textures and pre-created default [`TextureView`]s.
 #[derive(Default)]
 pub struct RuneTextureStore {
-    textures: HashMap<String, Texture>,
+    textures: HashMap<String, StoredTexture>,
 }
 
 impl RuneTextureStore {
@@ -45,7 +55,10 @@ impl RuneTextureStore {
 
     /// Registers or replaces a pre-created GPU texture under `id`.
     pub fn set_texture(&mut self, id: impl Into<String>, texture: Texture) {
-        self.textures.insert(id.into(), texture);
+        let view = texture.create_view(&TextureViewDescriptor::default());
+        let uid = NEXT_TEXTURE_UID.fetch_add(1, Ordering::Relaxed);
+        self.textures
+            .insert(id.into(), StoredTexture { uid, texture, view });
     }
 
     /// Uploads sRGB RGBA8 pixel data into a new `Rgba8UnormSrgb` 2D texture and
@@ -129,10 +142,16 @@ impl RuneTextureStore {
     }
 
     pub fn get_texture(&self, id: &str) -> Option<&Texture> {
-        self.textures.get(id)
+        self.textures.get(id).map(|entry| &entry.texture)
+    }
+
+    pub(crate) fn get_texture_view_and_uid(&self, id: &str) -> Option<(&TextureView, u64)> {
+        self.textures
+            .get(id)
+            .map(|entry| (&entry.view, entry.uid))
     }
 
     pub fn remove_texture(&mut self, id: &str) -> Option<Texture> {
-        self.textures.remove(id)
+        self.textures.remove(id).map(|entry| entry.texture)
     }
 }

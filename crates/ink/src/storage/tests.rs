@@ -577,6 +577,259 @@ fn brush_and_stock_brushes_and_versioning_roundtrip() {
     assert_eq!(with_unknown, v0_family);
 }
 
+#[test]
+fn raw_fallback_bytes_preserve_unknown_fields_byte_for_byte() {
+    let v0_family = BrushFamily::create_with_coats(
+        vec![BrushCoat::default()],
+        InputModel::Passthrough(PassthroughModel),
+        BrushFamilyMetadata {
+            client_brush_family_id: "base-v0".to_string(),
+            developer_comment: String::new(),
+        },
+    )
+    .unwrap();
+
+    // Synthesize a future v99 BrushFamily embedded inside `newer_brush_families`
+    // containing unknown top-level and deeply nested wire fields (varint,
+    // fixed32, length-delimited submessage inside BrushCoat).
+    let mut outer = ProtoWriter::new();
+    encode_brush_family(&v0_family).encode(&mut outer);
+    outer.write_uint32(777, 0xCAFE);
+    outer.write_message(9, |newer| {
+        newer.write_string(3, "future-v99");
+        newer.write_int32(8, 99);
+        newer.write_string(500, "unknown-v99-feature");
+        newer.write_float(501, 42.5);
+        newer.write_message(4, |coat| {
+            coat.write_message(1, |tip| {
+                tip.write_float(1, 0.5);
+                tip.write_uint32(888, 98765);
+            });
+            coat.write_bytes(900, &[0xDE, 0xAD, 0xBE, 0xEF]);
+        });
+    });
+    let original_bytes = outer.into_bytes();
+
+    // Decode with a v1 client: falls back to base-v0 while retaining the exact
+    // verbatim raw wire bytes (including unknown fields inside v99!).
+    let decoded = decode_brush_family_from_bytes(&original_bytes, Version::K1).unwrap();
+    assert_eq!(decoded.metadata().client_brush_family_id, "base-v0");
+    assert!(decoded.has_fallbacks());
+    assert_eq!(
+        decoded.opaque_decoded_proto_bytes_with_fallbacks(),
+        original_bytes.as_slice()
+    );
+
+    // Byte-level and struct-level re-encoding must both emit identical bytes.
+    assert_eq!(encode_brush_family_to_bytes(&decoded), original_bytes);
+    assert_eq!(
+        encode_brush_family(&decoded).encode_to_vec(),
+        original_bytes
+    );
+
+    // Brush-level round-trip also preserves the verbatim fallback family bytes.
+    let brush = Brush::create(decoded, Color::red(), 12.0, 0.1).unwrap();
+    let brush_bytes = encode_brush_to_bytes(&brush);
+    let brush_roundtrip = decode_brush_from_bytes(&brush_bytes, Version::K1).unwrap();
+    assert_eq!(
+        brush_roundtrip
+            .family()
+            .opaque_decoded_proto_bytes_with_fallbacks(),
+        original_bytes.as_slice()
+    );
+    assert_eq!(encode_brush_to_bytes(&brush_roundtrip), brush_bytes);
+}
+
 fn v0_family_proto_append(family: &BrushFamily, w: &mut ProtoWriter) {
     encode_brush_family(family).encode(w);
+}
+
+
+// ---------------------------------------------------------------------------
+// Additional upstream storage negative/malformed proto tests
+// (partitioned_mesh_test.cc, numeric_run_test.cc, mesh_format_test.cc, wire)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn upstream_partitioned_mesh_malformed_proto_rejections() {
+    use crate::geometry::MeshFormat;
+    use crate::storage::mesh::{decode_partitioned_mesh, encode_mesh_format};
+    use crate::storage::proto::{CodedMeshProto, CodedModeledShapeProto};
+
+    // 1. Group count mismatch
+    {
+        let proto = CodedModeledShapeProto {
+            meshes: vec![CodedMeshProto::default()],
+            group_formats: vec![encode_mesh_format(&MeshFormat::default())],
+            group_first_mesh_indices: vec![0, 0],
+            group_first_outline_indices: vec![0],
+            ..CodedModeledShapeProto::default()
+        };
+        let err = decode_partitioned_mesh(&proto, false).unwrap_err();
+        assert!(err.contains("group"), "unexpected err: {err}");
+    }
+
+    // 2. Nonzero first mesh index
+    {
+        let proto = CodedModeledShapeProto {
+            meshes: vec![CodedMeshProto::default(), CodedMeshProto::default()],
+            group_formats: vec![encode_mesh_format(&MeshFormat::default())],
+            group_first_mesh_indices: vec![1],
+            group_first_outline_indices: vec![0],
+            ..CodedModeledShapeProto::default()
+        };
+        let err = decode_partitioned_mesh(&proto, false).unwrap_err();
+        assert!(err.contains("start with zero"), "unexpected err: {err}");
+    }
+
+    // 3. Nonzero first outline index
+    {
+        let proto = CodedModeledShapeProto {
+            group_formats: vec![encode_mesh_format(&MeshFormat::default())],
+            group_first_mesh_indices: vec![0],
+            group_first_outline_indices: vec![1],
+            ..CodedModeledShapeProto::default()
+        };
+        let err = decode_partitioned_mesh(&proto, false).unwrap_err();
+        assert!(err.contains("start with zero"), "unexpected err: {err}");
+    }
+
+    // 4. Out-of-bounds mesh index
+    {
+        let proto = CodedModeledShapeProto {
+            meshes: vec![CodedMeshProto::default(), CodedMeshProto::default()],
+            group_formats: vec![
+                encode_mesh_format(&MeshFormat::default()),
+                encode_mesh_format(&MeshFormat::default()),
+            ],
+            group_first_mesh_indices: vec![0, 3],
+            group_first_outline_indices: vec![0, 0],
+            ..CodedModeledShapeProto::default()
+        };
+        let err = decode_partitioned_mesh(&proto, false).unwrap_err();
+        assert!(err.contains("meshes_size"), "unexpected err: {err}");
+    }
+
+    // 5. Out-of-bounds outline index
+    {
+        let proto = CodedModeledShapeProto {
+            meshes: vec![CodedMeshProto::default(), CodedMeshProto::default()],
+            group_formats: vec![
+                encode_mesh_format(&MeshFormat::default()),
+                encode_mesh_format(&MeshFormat::default()),
+            ],
+            group_first_mesh_indices: vec![0, 1],
+            group_first_outline_indices: vec![0, 1],
+            ..CodedModeledShapeProto::default()
+        };
+        let err = decode_partitioned_mesh(&proto, false).unwrap_err();
+        assert!(err.contains("outlines_size"), "unexpected err: {err}");
+    }
+
+    // 6. Decreasing first mesh indices
+    {
+        let proto = CodedModeledShapeProto {
+            meshes: vec![CodedMeshProto::default(); 3],
+            group_formats: vec![encode_mesh_format(&MeshFormat::default()); 3],
+            group_first_mesh_indices: vec![0, 2, 1],
+            group_first_outline_indices: vec![0, 0, 0],
+            ..CodedModeledShapeProto::default()
+        };
+        let err = decode_partitioned_mesh(&proto, false).unwrap_err();
+        assert!(
+            err.contains("group_first_mesh_indices"),
+            "unexpected err: {err}"
+        );
+    }
+
+    // 7. Decreasing first outline indices
+    {
+        let proto = CodedModeledShapeProto {
+            meshes: vec![CodedMeshProto::default(); 3],
+            outlines: vec![CodedNumericRunProto::default(); 2],
+            group_formats: vec![encode_mesh_format(&MeshFormat::default()); 3],
+            group_first_mesh_indices: vec![0, 1, 2],
+            group_first_outline_indices: vec![0, 2, 1],
+        };
+        let err = decode_partitioned_mesh(&proto, false).unwrap_err();
+        assert!(
+            err.contains("group_first_outline_indices"),
+            "unexpected err: {err}"
+        );
+    }
+
+    // 8. Empty CodedModeledShape decodes cleanly to empty PartitionedMesh
+    let empty = decode_partitioned_mesh(&CodedModeledShapeProto::default(), true).unwrap();
+    assert_eq!(empty.render_group_count(), 0);
+    assert!(empty.bounds().is_empty());
+}
+
+#[test]
+fn upstream_storage_wire_corruption_and_untrusted_proto_hardening() {
+    use crate::storage::mesh::decode_mesh_format;
+    use crate::storage::proto::{CodedStrokeInputBatchProto, MeshFormatProto};
+    use crate::storage::stroke_input_batch::decode_stroke_input_batch_proto;
+    use crate::geometry::mesh_format::IndexFormat;
+
+    // Truncated varint / length-delimited / fixed32 wire inputs must fail cleanly (never panic!)
+    for bad in [
+        &[0x08u8, 0x80][..],                   // truncated varint
+        &[0x12u8, 0x10, 0x01, 0x02][..],       // truncated length-delimited
+        &[0x0Du8, 0x01, 0x02][..],             // truncated fixed32
+        &[0x09u8, 0x01, 0x02, 0x03][..],       // truncated fixed64
+        &[0x0Eu8][..],                         // invalid wire type 6
+        &[0x0Cu8][..],                         // unexpected end-group tag
+        &[0x00u8][..],                         // field number 0
+    ] {
+        assert!(BrushFamilyProto::decode(bad).is_err());
+        assert!(CodedModeledShapeProto::decode(bad).is_err());
+        assert!(CodedStrokeInputBatchProto::decode(bad).is_err());
+    }
+
+    // Deeply nested messages exceeding MAX_RECURSION_DEPTH (100) must fail cleanly
+    let mut nested = Vec::new();
+    for _ in 0..120 {
+        let mut w = ProtoWriter::new();
+        w.write_bytes(9, &nested);
+        nested = w.into_bytes();
+    }
+    assert!(BrushFamilyProto::decode(&nested).is_err());
+
+    // Mismatched numeric run lengths in CodedStrokeInputBatchProto
+    let bad_batch = CodedStrokeInputBatchProto {
+        x_stroke_space: Some(CodedNumericRunProto {
+            deltas: vec![0, 10, 20],
+            ..Default::default()
+        }),
+        y_stroke_space: Some(CodedNumericRunProto {
+            deltas: vec![0, 10],
+            ..Default::default()
+        }),
+        elapsed_time_seconds: Some(CodedNumericRunProto {
+            deltas: vec![0, 1, 2],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(decode_stroke_input_batch_proto(&bad_batch).is_err());
+
+    // Unknown attribute ID skipped gracefully using `attribute_component_counts`
+    let fmt_with_unknown = MeshFormatProto {
+        attribute_types: vec![2, 999], // Float2Unpacked + unknown future type
+        attribute_ids: vec![1, 999],   // Position + unknown future ID
+        attribute_component_counts: vec![2, 3],
+    };
+    let decoded_fmt =
+        decode_mesh_format(&fmt_with_unknown, IndexFormat::Bit32Unpacked16BitPacked).unwrap();
+    assert_eq!(decoded_fmt.format.attributes().len(), 1);
+
+    // Unknown attribute type WITHOUT attribute_component_counts must fail
+    let fmt_missing_counts = MeshFormatProto {
+        attribute_types: vec![2, 999],
+        attribute_ids: vec![1, 999],
+        attribute_component_counts: vec![],
+    };
+    assert!(
+        decode_mesh_format(&fmt_missing_counts, IndexFormat::Bit32Unpacked16BitPacked).is_err()
+    );
 }

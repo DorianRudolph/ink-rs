@@ -1061,3 +1061,183 @@ fn diff_rendering_helpers_against_cpp() {
     r.assert_eof();
     let _ = BrushFamily::default();
 }
+
+
+fn read_transform(r: &mut BinReader<'_>) -> AffineTransform {
+    AffineTransform::new(
+        r.read_f32(),
+        r.read_f32(),
+        r.read_f32(),
+        r.read_f32(),
+        r.read_f32(),
+        r.read_f32(),
+    )
+}
+
+#[test]
+fn diff_randomized_stress_suite_against_cpp() {
+    let raw = std::fs::read(golden_path("stress.bin")).unwrap();
+    let mut r = BinReader::new(&raw);
+
+    // Part 1: 16 randomized messy strokes across all brush types & path archetypes
+    let num_strokes = r.read_u32();
+    assert_eq!(num_strokes, 16);
+    for _ in 0..num_strokes {
+        let name = r.read_string();
+        let brush = decode_brush_from_bytes(r.read_bytes(), Version::DEVELOPMENT).unwrap();
+        let inputs = decode_stroke_input_batch_from_bytes(r.read_bytes()).unwrap();
+        let golden = read_golden_shape(&mut r);
+
+        let stroke = Stroke::new(brush.clone(), inputs.clone());
+        verify_shape_against_golden(&name, stroke.shape(), &brush, &inputs, &golden, true);
+    }
+
+    // Part 2: 10 randomized multi-cut geometric eraser + split + chained subtract cases
+    let num_eraser = r.read_u32();
+    assert_eq!(num_eraser, 10);
+    for _ in 0..num_eraser {
+        let name = r.read_string();
+        let brush = decode_brush_from_bytes(r.read_bytes(), Version::DEVELOPMENT).unwrap();
+        let inputs = decode_stroke_input_batch_from_bytes(r.read_bytes()).unwrap();
+        let stroke_transform = read_transform(&mut r);
+        let split_tol = r.read_f32();
+        let num_cuts = r.read_u32();
+
+        let mut cur = Stroke::new(brush.clone(), inputs.clone());
+        for _ in 0..num_cuts {
+            let mask = decode_partitioned_mesh_from_bytes(r.read_bytes(), false).unwrap();
+            let mask_tr = read_transform(&mut r);
+            cur = cur.subtract(&mask, mask_tr, stroke_transform);
+        }
+
+        let golden_sub = read_golden_shape(&mut r);
+        verify_shape_against_golden(
+            &format!("{name}.subtracted"),
+            cur.shape(),
+            &brush,
+            &inputs,
+            &golden_sub,
+            false,
+        );
+
+        let piece_count = r.read_u32() as usize;
+        let mut golden_pieces = Vec::with_capacity(piece_count);
+        for _ in 0..piece_count {
+            golden_pieces.push(read_golden_shape(&mut r));
+        }
+
+        let pieces = cur.split(stroke_transform, split_tol);
+        assert_eq!(
+            pieces.len(),
+            golden_pieces.len(),
+            "{name}: split piece count mismatch (rust={} cpp={})",
+            pieces.len(),
+            golden_pieces.len()
+        );
+
+        let mut rust_sorted: Vec<&Stroke> = pieces.iter().collect();
+        rust_sorted.sort_by(|a, b| {
+            let ra = a.shape().bounds().as_rect().unwrap();
+            let rb = b.shape().bounds().as_rect().unwrap();
+            ra.x_min()
+                .total_cmp(&rb.x_min())
+                .then_with(|| ra.y_min().total_cmp(&rb.y_min()))
+        });
+        let mut cpp_sorted: Vec<&GoldenShape> = golden_pieces.iter().collect();
+        cpp_sorted.sort_by(|a, b| {
+            let ra = a.bounds.unwrap();
+            let rb = b.bounds.unwrap();
+            ra[0]
+                .total_cmp(&rb[0])
+                .then_with(|| ra[1].total_cmp(&rb[1]))
+        });
+
+        for (i, (rp, gp)) in rust_sorted.iter().zip(cpp_sorted.iter()).enumerate() {
+            verify_shape_against_golden(
+                &format!("{name}.piece[{i}]"),
+                rp.shape(),
+                &brush,
+                &inputs,
+                gp,
+                false,
+            );
+        }
+
+        let has_chain = r.read_u8() != 0;
+        if has_chain {
+            let chain_mask = decode_partitioned_mesh_from_bytes(r.read_bytes(), false).unwrap();
+            let golden_chain = read_golden_shape(&mut r);
+            let chained = rust_sorted[0].subtract(
+                &chain_mask,
+                AffineTransform::IDENTITY,
+                AffineTransform::IDENTITY,
+            );
+            verify_shape_against_golden(
+                &format!("{name}.chained_subtract"),
+                chained.shape(),
+                &brush,
+                &inputs,
+                &golden_chain,
+                false,
+            );
+        }
+    }
+
+    // Part 3: 6 randomized incremental InProgressStroke cases with volatile predictions
+    let num_inc = r.read_u32();
+    assert_eq!(num_inc, 6);
+    for _ in 0..num_inc {
+        let name = r.read_string();
+        let brush = decode_brush_from_bytes(r.read_bytes(), Version::DEVELOPMENT).unwrap();
+        let chunk_count = r.read_u32() as usize;
+        let mid_step = chunk_count / 2;
+
+        let mut ips = InProgressStroke::new();
+        ips.start(&brush, 0, 0.0);
+        let mut cur_time = Duration32::ZERO;
+
+        for s in 0..chunk_count {
+            let real_b = decode_stroke_input_batch_from_bytes(r.read_bytes()).unwrap();
+            let pred_b = decode_stroke_input_batch_from_bytes(r.read_bytes()).unwrap();
+            ips.enqueue_inputs(&real_b, &pred_b).unwrap();
+            if !real_b.is_empty() {
+                cur_time = cur_time.max(real_b.last().elapsed_time);
+            }
+            ips.update_shape(cur_time).unwrap();
+
+            if s == mid_step {
+                let wet_golden = read_golden_wet(&mut r);
+                assert_eq!(ips.brush_coat_count() as usize, wet_golden.len());
+                for (c, gc) in wet_golden.iter().enumerate() {
+                    let m = ips.mesh(c as u32);
+                    assert!(
+                        m.vertex_count().abs_diff(gc.vertex_count) <= 2,
+                        "{name}.wet_mid.coat[{c}]: vertex_count rust={} cpp={}",
+                        m.vertex_count(),
+                        gc.vertex_count
+                    );
+                    assert!(
+                        m.triangle_count().abs_diff(gc.triangle_count) <= 2,
+                        "{name}.wet_mid.coat[{c}]: triangle_count rust={} cpp={}",
+                        m.triangle_count(),
+                        gc.triangle_count
+                    );
+                }
+            }
+        }
+        ips.finish_inputs();
+        ips.update_shape(Duration32::INFINITE).unwrap();
+        let final_stroke = ips.copy_to_stroke(RetainAttributes::All);
+        let golden_final = read_golden_shape(&mut r);
+        verify_shape_against_golden(
+            &format!("{name}.final"),
+            final_stroke.shape(),
+            &brush,
+            ips.inputs(),
+            &golden_final,
+            true,
+        );
+    }
+
+    r.assert_eof();
+}

@@ -2041,10 +2041,22 @@ pub struct BrushFamilyProto {
     pub developer_comment: Option<String>,
     pub min_version: Option<i32>,
     pub newer_brush_families: Vec<BrushFamilyProto>,
+    /// Raw unknown wire fields preserved at the top level of this message.
+    pub unknown_fields: Vec<u8>,
+    /// Verbatim wire bytes captured during decoding so versioned fallback
+    /// preservation retains unknown fields at arbitrary nesting depths.
+    pub raw_decoded_bytes: Option<Vec<u8>>,
+    /// When set, [`encode`](Self::encode) emits these verbatim wire bytes
+    /// instead of re-serializing individual fields.
+    pub opaque_raw_override: Option<Vec<u8>>,
 }
 
 impl BrushFamilyProto {
     pub fn encode(&self, w: &mut ProtoWriter) {
+        if let Some(ref raw) = self.opaque_raw_override {
+            w.write_raw_bytes(raw);
+            return;
+        }
         if let Some(ref id) = self.client_brush_family_id {
             w.write_string(3, id);
         }
@@ -2069,6 +2081,9 @@ impl BrushFamilyProto {
         for newer in &self.newer_brush_families {
             w.write_message(9, |s| newer.encode(s));
         }
+        if !self.unknown_fields.is_empty() {
+            w.write_raw_bytes(&self.unknown_fields);
+        }
     }
 
     pub fn encode_to_vec(&self) -> Vec<u8> {
@@ -2078,8 +2093,13 @@ impl BrushFamilyProto {
     }
 
     pub fn decode_from_reader(r: &mut ProtoReader<'_>) -> Result<Self, String> {
-        let mut out = Self::default();
+        let raw_bytes = r.remaining_bytes().to_vec();
+        let mut out = Self {
+            raw_decoded_bytes: Some(raw_bytes),
+            ..Self::default()
+        };
         while !r.is_eof() {
+            let field_start = r.position();
             let (field, wt) = r.read_tag()?;
             match field {
                 3 => {
@@ -2131,7 +2151,11 @@ impl BrushFamilyProto {
                     out.newer_brush_families
                         .push(BrushFamilyProto::decode_from_reader(&mut sub)?);
                 }
-                _ => r.skip_field(field, wt)?,
+                _ => {
+                    r.skip_field(field, wt)?;
+                    out.unknown_fields
+                        .extend_from_slice(r.slice_from(field_start));
+                }
             }
         }
         Ok(out)

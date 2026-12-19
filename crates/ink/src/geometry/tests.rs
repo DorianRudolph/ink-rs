@@ -728,3 +728,384 @@ fn polyline_processing_walk_distance_intersections_and_connections() {
     assert_eq!(cdata.new_first_point, Point::new(5.0, 3.0));
     assert!(!cdata.connect_last);
 }
+
+
+// ---------------------------------------------------------------------------
+// Additional upstream geometry tests: outline_processing_test.cc,
+// outline_triangulation_test.cc, static_rtree_test.cc, mesh_packing_test.cc
+// ---------------------------------------------------------------------------
+
+#[test]
+fn upstream_outline_processing_self_intersections_diamonds_and_holes() {
+    use crate::geometry::outline_processing::{MonotoneChain, ShapeOutline};
+
+    let make_outline = |chains: Vec<(Vec<Point>, i32)>| {
+        ShapeOutline::from_chains(
+            chains
+                .into_iter()
+                .map(|(pts, orient)| MonotoneChain::new(pts, orient))
+                .collect(),
+        )
+    };
+
+    // BasicTriangle
+    {
+        let (a, b, c) = (Point::new(0.0, 0.0), Point::new(2.0, 0.0), Point::new(1.0, 1.0));
+        let outline = ShapeOutline::from_loops(&[vec![a, b, c]]);
+        assert_eq!(outline, make_outline(vec![(vec![a, c, b], -1), (vec![a, b], 1)]));
+    }
+
+    // SelfIntersection (bow-tie indent)
+    {
+        let a = Point::new(-5.0, -2.0);
+        let b = Point::new(5.0, -2.0);
+        let c = Point::new(2.0, 4.0);
+        let d = Point::new(-2.0, 0.0);
+        let e = Point::new(2.0, 0.0);
+        let f = Point::new(-2.0, 4.0);
+        let x1 = Point::new(0.0, 2.0);
+        let outline = ShapeOutline::from_loops(&[vec![a, b, c, d, e, f]]);
+        assert_eq!(
+            outline,
+            make_outline(vec![(vec![a, f, x1, c, b], -1), (vec![a, b], 1)])
+        );
+    }
+
+    // SelfIntersection2 (touching bottom edge)
+    {
+        let a = Point::new(0.0, 0.0);
+        let b = Point::new(4.0, 0.0);
+        let c = Point::new(3.0, 2.0);
+        let d = Point::new(2.0, 0.0);
+        let e = Point::new(1.0, 3.0);
+        let outline = ShapeOutline::from_loops(&[vec![a, b, c, d, e]]);
+        assert_eq!(
+            outline,
+            make_outline(vec![(vec![a, d, b], 1), (vec![a, e, d, c, b], -1)])
+        );
+    }
+
+    // SelfIntersection3
+    {
+        let a = Point::new(1.1, 0.0);
+        let b = Point::new(4.0, 0.0);
+        let c = Point::new(3.0, 2.0);
+        let d = Point::new(2.0, 0.0);
+        let e = Point::new(1.0, 3.0);
+        let outline = ShapeOutline::from_loops(&[vec![a, b, c, d, e]]);
+        assert_eq!(
+            outline,
+            make_outline(vec![(vec![e, a, d, b], 1), (vec![e, d, c, b], -1)])
+        );
+    }
+
+    // SelfIntersection4
+    {
+        let a = Point::new(0.0, 0.0);
+        let b = Point::new(4.0, 0.0);
+        let c = Point::new(3.0, 2.0);
+        let d = Point::new(2.0, 0.0);
+        let e = Point::new(3.0, -3.0);
+        let f = Point::new(5.0, -3.0);
+        let g = Point::new(6.0, 0.0);
+        let h = Point::new(5.0, 3.0);
+        let i = Point::new(1.0, 3.0);
+        let outline = ShapeOutline::from_loops(&[vec![a, b, c, d, e, f, g, h, i]]);
+        assert_eq!(
+            outline,
+            make_outline(vec![(vec![a, d, e, f, g], 1), (vec![a, i, h, g], -1)])
+        );
+    }
+
+    // VerticalSegments
+    {
+        let a = Point::new(0.0, 0.0);
+        let b = Point::new(2.0, 0.0);
+        let c = Point::new(2.0, 2.0);
+        let d = Point::new(0.0, 2.0);
+        let outline = ShapeOutline::from_loops(&[vec![a, b, c, d]]);
+        assert_eq!(
+            outline,
+            make_outline(vec![(vec![a, d, c], -1), (vec![a, b, c], 1)])
+        );
+    }
+
+    // SumTwoDiamonds
+    {
+        let a = Point::new(-4.0, 0.0);
+        let b = Point::new(-1.0, -3.0);
+        let c = Point::new(2.0, 0.0);
+        let d = Point::new(-1.0, 3.0);
+        let e = Point::new(-2.0, 0.0);
+        let f = Point::new(1.0, -3.0);
+        let g = Point::new(4.0, 0.0);
+        let h = Point::new(1.0, 3.0);
+        let x1 = Point::new(0.0, -2.0);
+        let x2 = Point::new(0.0, 2.0);
+        let outline = ShapeOutline::from_loops(&[vec![a, b, c, d], vec![e, f, g, h]]);
+        assert_eq!(
+            outline,
+            make_outline(vec![
+                (vec![a, b, x1, f, g], 1),
+                (vec![a, d, x2, h, g], -1)
+            ])
+        );
+    }
+
+    // SubtractTwoDiamonds (opposite winding)
+    {
+        let a = Point::new(-4.0, 0.0);
+        let b = Point::new(-1.0, -3.0);
+        let c = Point::new(2.0, 0.0);
+        let d = Point::new(-1.0, 3.0);
+        let e = Point::new(-2.0, 0.0);
+        let h = Point::new(1.0, -3.0);
+        let g = Point::new(4.0, 0.0);
+        let f = Point::new(1.0, 3.0);
+        let x1 = Point::new(0.0, -2.0);
+        let x2 = Point::new(0.0, 2.0);
+        let outline = ShapeOutline::from_loops(&[vec![a, b, c, d], vec![e, f, g, h]]);
+        assert_eq!(
+            outline,
+            make_outline(vec![
+                (vec![a, b, x1], 1),
+                (vec![e, x1], -1),
+                (vec![a, d, x2], -1),
+                (vec![e, x2], 1)
+            ])
+        );
+    }
+
+    // PolygonWithHole via self-crossing slit
+    {
+        let a = Point::new(0.0, 0.0);
+        let b = Point::new(14.0, 0.0);
+        let c = Point::new(14.0, 12.0);
+        let d = Point::new(4.0, 12.0);
+        let e = Point::new(4.0, 3.0);
+        let f = Point::new(7.0, 3.0);
+        let g = Point::new(7.0, 9.0);
+        let h = Point::new(10.0, 9.0);
+        let i = Point::new(10.0, 6.0);
+        let j = Point::new(0.0, 6.0);
+        let x1 = Point::new(4.0, 6.0);
+        let x2 = Point::new(7.0, 6.0);
+        let outline = ShapeOutline::from_loops(&[vec![j, a, b, c, d, e, f, g, h, i]]);
+        assert_eq!(
+            outline,
+            make_outline(vec![
+                (vec![a, j, x1, d, c], -1),
+                (vec![a, b, c], 1),
+                (vec![x2, i, h], -1),
+                (vec![x2, g, h], 1),
+            ])
+        );
+    }
+}
+
+#[test]
+fn upstream_outline_triangulation_all_shapes_and_concave_cases() {
+    use crate::geometry::outline_processing::{MonotoneChain, ShapeOutline};
+    use crate::geometry::outline_triangulation::triangulate;
+
+    let contains = |verts: &[Point], tris: &[[u32; 3]], p: Point| {
+        tris.iter()
+            .any(|t| Triangle::new(verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]).contains(p))
+    };
+    let check_valid_ccw = |verts: &[Point], tris: &[[u32; 3]]| {
+        for t in tris {
+            assert!((t[0] as usize) < verts.len());
+            assert!((t[1] as usize) < verts.len());
+            assert!((t[2] as usize) < verts.len());
+            let tri = Triangle::new(verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]);
+            assert!(tri.signed_area() > 0.0, "non-CCW triangle {tri:?}");
+        }
+    };
+
+    // Empty
+    let empty = triangulate(&ShapeOutline::default());
+    assert!(empty.vertices.is_empty());
+    assert!(empty.triangles.is_empty());
+
+    // TriangleWithExtraCollinearVertex
+    {
+        let (a, m, b, c) = (
+            Point::new(0.0, 0.0),
+            Point::new(1.0, 0.0),
+            Point::new(2.0, 0.0),
+            Point::new(1.0, 2.0),
+        );
+        let outline = ShapeOutline::from_chains(vec![
+            MonotoneChain::new(vec![a, m, b], 1),
+            MonotoneChain::new(vec![a, c, b], -1),
+        ]);
+        let res = triangulate(&outline);
+        assert_eq!(res.vertices.len(), 4);
+        assert_eq!(res.triangles.len(), 2);
+        check_valid_ccw(&res.vertices, &res.triangles);
+        assert!(contains(&res.vertices, &res.triangles, Point::new(0.5, 0.5)));
+        assert!(contains(&res.vertices, &res.triangles, Point::new(1.5, 0.5)));
+        assert!(!contains(&res.vertices, &res.triangles, Point::new(0.5, -0.5)));
+    }
+
+    // ConcavePolygon (upper notch)
+    {
+        let (a, b, c, d, e) = (
+            Point::new(0.0, 0.0),
+            Point::new(2.0, 4.0),
+            Point::new(4.0, 2.0),
+            Point::new(6.0, 4.0),
+            Point::new(8.0, 0.0),
+        );
+        let outline = ShapeOutline::from_chains(vec![
+            MonotoneChain::new(vec![a, e], 1),
+            MonotoneChain::new(vec![a, b, c, d, e], -1),
+        ]);
+        let res = triangulate(&outline);
+        assert_eq!(res.vertices.len(), 5);
+        assert_eq!(res.triangles.len(), 3);
+        check_valid_ccw(&res.vertices, &res.triangles);
+        assert!(contains(&res.vertices, &res.triangles, Point::new(2.0, 2.0)));
+        assert!(contains(&res.vertices, &res.triangles, Point::new(4.0, 1.0)));
+        assert!(!contains(&res.vertices, &res.triangles, Point::new(4.0, 3.0)));
+    }
+
+    // ConcaveLowerChain
+    {
+        let (a, b, c, d, e) = (
+            Point::new(0.0, 0.0),
+            Point::new(2.0, -4.0),
+            Point::new(4.0, -2.0),
+            Point::new(6.0, -4.0),
+            Point::new(8.0, 0.0),
+        );
+        let outline = ShapeOutline::from_chains(vec![
+            MonotoneChain::new(vec![a, b, c, d, e], 1),
+            MonotoneChain::new(vec![a, e], -1),
+        ]);
+        let res = triangulate(&outline);
+        assert_eq!(res.vertices.len(), 5);
+        assert_eq!(res.triangles.len(), 3);
+        check_valid_ccw(&res.vertices, &res.triangles);
+        assert!(contains(&res.vertices, &res.triangles, Point::new(2.0, -2.0)));
+        assert!(!contains(&res.vertices, &res.triangles, Point::new(4.0, -3.0)));
+    }
+
+    // ConcaveRight & ConcaveLeft
+    {
+        let (a, b, c, d, e) = (
+            Point::new(0.0, 0.0),
+            Point::new(6.0, 0.0),
+            Point::new(2.0, 2.0),
+            Point::new(6.0, 4.0),
+            Point::new(0.0, 4.0),
+        );
+        let outline = ShapeOutline::from_chains(vec![
+            MonotoneChain::new(vec![a, b], 1),
+            MonotoneChain::new(vec![c, b], -1),
+            MonotoneChain::new(vec![c, d], 1),
+            MonotoneChain::new(vec![a, e, d], -1),
+        ]);
+        let res = triangulate(&outline);
+        assert_eq!(res.vertices.len(), 5);
+        assert_eq!(res.triangles.len(), 3);
+        check_valid_ccw(&res.vertices, &res.triangles);
+        assert!(contains(&res.vertices, &res.triangles, Point::new(1.0, 2.0)));
+        assert!(!contains(&res.vertices, &res.triangles, Point::new(5.0, 2.0)));
+    }
+    {
+        let (a, b, c, d, e) = (
+            Point::new(0.0, 0.0),
+            Point::new(6.0, 0.0),
+            Point::new(6.0, 4.0),
+            Point::new(0.0, 4.0),
+            Point::new(4.0, 2.0),
+        );
+        let outline = ShapeOutline::from_chains(vec![
+            MonotoneChain::new(vec![a, b, c], 1),
+            MonotoneChain::new(vec![a, e], -1),
+            MonotoneChain::new(vec![d, e], 1),
+            MonotoneChain::new(vec![d, c], -1),
+        ]);
+        let res = triangulate(&outline);
+        assert_eq!(res.vertices.len(), 5);
+        assert_eq!(res.triangles.len(), 3);
+        check_valid_ccw(&res.vertices, &res.triangles);
+        assert!(contains(&res.vertices, &res.triangles, Point::new(5.0, 2.0)));
+        assert!(!contains(&res.vertices, &res.triangles, Point::new(1.0, 2.0)));
+    }
+
+    // SquareWithHole (diamond hole)
+    {
+        let a = Point::new(0.0, 0.0);
+        let b = Point::new(4.0, 0.0);
+        let c = Point::new(4.0, 4.0);
+        let d = Point::new(0.0, 4.0);
+        let p = Point::new(1.0, 2.0);
+        let q = Point::new(2.0, 3.0);
+        let r = Point::new(3.0, 2.0);
+        let s = Point::new(2.0, 1.0);
+        let outline = ShapeOutline::from_loops(&[vec![a, b, c, d], vec![p, q, r, s]]);
+        let res = triangulate(&outline);
+        assert_eq!(res.vertices.len(), 8);
+        assert_eq!(res.triangles.len(), 8);
+        check_valid_ccw(&res.vertices, &res.triangles);
+        assert!(!contains(&res.vertices, &res.triangles, Point::new(2.0, 2.0)));
+        assert!(contains(&res.vertices, &res.triangles, Point::new(0.5, 0.5)));
+        assert!(contains(&res.vertices, &res.triangles, Point::new(3.5, 3.5)));
+    }
+}
+
+#[test]
+fn upstream_static_rtree_boundaries_and_early_termination() {
+    use crate::geometry::intersects::intersects_rect_rect;
+    use crate::geometry::static_rtree::StaticRTree;
+
+    // Empty tree
+    let empty: StaticRTree<u32> = StaticRTree::new(Vec::new(), |_| Rect::default());
+    let mut hits = Vec::new();
+    empty.visit_intersected_elements(
+        &Rect::from_two_points(Point::new(-10.0, -10.0), Point::new(10.0, 10.0)),
+        |&v| {
+            hits.push(v);
+            true
+        },
+    );
+    assert!(hits.is_empty());
+
+    // Exact branching-factor boundary sizes: 1, 16, 17, 256, 257
+    for &n in &[1u32, 16, 17, 256, 257] {
+        let items: Vec<(u32, Rect)> = (0..n)
+            .map(|i| {
+                let x = (i % 17) as f32 * 3.0;
+                let y = (i / 17) as f32 * 3.0;
+                (i, Rect::from_two_points(Point::new(x, y), Point::new(x + 2.0, y + 2.0)))
+            })
+            .collect();
+        let tree = StaticRTree::<(u32, Rect)>::new(items.clone(), |&(_, r)| r);
+        let query = Rect::from_two_points(Point::new(1.0, 1.0), Point::new(14.0, 10.0));
+        let mut expected: Vec<u32> = items
+            .iter()
+            .filter(|(_, r)| intersects_rect_rect(r, &query))
+            .map(|(i, _)| *i)
+            .collect();
+        let mut actual = Vec::new();
+        tree.visit_intersected_elements(&query, |&(i, _)| {
+            actual.push(i);
+            true
+        });
+        expected.sort();
+        actual.sort();
+        assert_eq!(actual, expected, "rtree mismatch for n={n}");
+
+        // Early termination after 1 match
+        if !expected.is_empty() {
+            let mut count = 0usize;
+            tree.visit_intersected_elements(&query, |_| {
+                count += 1;
+                false
+            });
+            assert_eq!(count, 1);
+        }
+    }
+}

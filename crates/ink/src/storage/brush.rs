@@ -1187,11 +1187,15 @@ fn encode_single_brush_family(
         },
         min_version: Some(version.value()),
         newer_brush_families: Vec::new(),
+        unknown_fields: Vec::new(),
+        raw_decoded_bytes: None,
+        opaque_raw_override: None,
     }
 }
 
-/// Encodes a [`BrushFamily`] into a [`BrushFamilyProto`], preserving opaque
-/// fallback proto bytes if the family was decoded with versioned fallbacks.
+/// Encodes a [`BrushFamily`] into a [`BrushFamilyProto`], preserving verbatim
+/// opaque fallback proto bytes (including unknown fields from newer versions)
+/// if the family was decoded with versioned fallbacks.
 pub fn encode_brush_family(family: &BrushFamily) -> BrushFamilyProto {
     encode_brush_family_with_callbacks(family, &mut |_| None, &mut |id| id.to_string())
 }
@@ -1201,10 +1205,10 @@ pub fn encode_brush_family_with_callbacks(
     get_bitmap: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
     get_encoded_texture_id: &mut dyn FnMut(&str) -> String,
 ) -> BrushFamilyProto {
-    if family.has_fallbacks()
-        && let Ok(parsed) =
-            BrushFamilyProto::decode(family.opaque_decoded_proto_bytes_with_fallbacks())
-    {
+    if family.has_fallbacks() {
+        let raw = family.opaque_decoded_proto_bytes_with_fallbacks();
+        let mut parsed = BrushFamilyProto::decode(raw).unwrap_or_default();
+        parsed.opaque_raw_override = Some(raw.to_vec());
         return parsed;
     }
     encode_single_brush_family(family, get_bitmap, get_encoded_texture_id)
@@ -1327,7 +1331,11 @@ pub fn decode_brush_family_with_callbacks(
     }
     let mut family = decode_single_brush_family(best, get_client_texture_id, max_version)?;
     if !family_proto.newer_brush_families.is_empty() {
-        family.set_opaque_decoded_proto_bytes_with_fallbacks(family_proto.encode_to_vec());
+        let raw_bytes = family_proto
+            .raw_decoded_bytes
+            .clone()
+            .unwrap_or_else(|| family_proto.encode_to_vec());
+        family.set_opaque_decoded_proto_bytes_with_fallbacks(raw_bytes);
     }
     Ok(family)
 }
@@ -1414,6 +1422,9 @@ pub fn decode_brush_with_callbacks(
 
 // Byte-level convenience helpers
 pub fn encode_brush_family_to_bytes(family: &BrushFamily) -> Vec<u8> {
+    if family.has_fallbacks() {
+        return family.opaque_decoded_proto_bytes_with_fallbacks().to_vec();
+    }
     encode_brush_family(family).encode_to_vec()
 }
 

@@ -1404,3 +1404,1020 @@ fn stroke_subtraction_triangle_and_end_to_end_subtract_and_split() {
     let merged = cut.split(AffineTransform::IDENTITY, 30.0);
     assert_eq!(merged.len(), 1);
 }
+
+
+// ---------------------------------------------------------------------------
+// Additional upstream stroke tests: stroke_subtraction_test.cc,
+// stroke_segmentation_test.cc, stroke_anti_aliasing_test.cc,
+// stroke_test.cc, in_progress_stroke_test.cc
+// ---------------------------------------------------------------------------
+
+fn find_mesh_vertex_near(mesh: &crate::geometry::Mesh, p: Point) -> Option<u32> {
+    for i in 0..mesh.vertex_count() {
+        let vp = mesh.vertex_position(i);
+        if (vp.x - p.x).abs() < 1e-4 && (vp.y - p.y).abs() < 1e-4 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn total_verts_and_tris(pm: &crate::geometry::PartitionedMesh) -> (u32, u32) {
+    let mut v = 0;
+    let mut t = 0;
+    for g in 0..pm.render_group_count() {
+        for m in pm.render_group_meshes(g) {
+            v += m.vertex_count();
+            t += m.triangle_count();
+        }
+    }
+    (v, t)
+}
+
+fn outline_points(pm: &crate::geometry::PartitionedMesh, g: u32, o: u32) -> Vec<Point> {
+    (0..pm.outline_vertex_count(g, o))
+        .map(|i| pm.outline_position(g, o, i))
+        .collect()
+}
+
+fn is_cyclic_perm_points(actual: &[Point], expected: &[Point]) -> bool {
+    if actual.len() != expected.len() {
+        return false;
+    }
+    let n = actual.len();
+    (0..n).any(|shift| {
+        (0..n).all(|i| {
+            let a = actual[(i + shift) % n];
+            let b = expected[i];
+            (a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4
+        })
+    })
+}
+
+#[test]
+fn upstream_stroke_subtraction_suite() {
+    use crate::geometry::algorithms::get_barycentric_coordinates;
+    use crate::geometry::mesh_format::{AttributeId, AttributeType, IndexFormat, MeshFormat};
+    use crate::geometry::partitioned_mesh::MutableMeshGroup;
+    use crate::geometry::{AffineTransform, MutableMesh, PartitionedMesh, Triangle, Vec2};
+    use crate::strokes::internal::stroke_subtraction::subtract;
+    use crate::types::SmallArray;
+
+    // 1. Disjoint
+    {
+        let mut ma = MutableMesh::default();
+        for p in [Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)] {
+            ma.append_vertex(p);
+        }
+        ma.append_triangle_indices([0, 1, 2]);
+        let pm_a = PartitionedMesh::from_mutable_mesh(&ma, &[&[0, 2, 1][..]], &[], &[]).unwrap();
+
+        let mut mb = MutableMesh::default();
+        for p in [
+            Point::new(100.0, 0.0),
+            Point::new(110.0, 0.0),
+            Point::new(100.0, 10.0),
+        ] {
+            mb.append_vertex(p);
+        }
+        mb.append_triangle_indices([0, 1, 2]);
+        let pm_b = PartitionedMesh::from_mutable_mesh(&mb, &[&[0, 2, 1][..]], &[], &[]).unwrap();
+
+        let res = subtract(&pm_a, AffineTransform::IDENTITY, &pm_b, AffineTransform::IDENTITY, 0.1)
+            .unwrap();
+        assert_eq!(total_verts_and_tris(&res), (3, 1));
+    }
+
+    // 2. TriangleMinusTriangle with custom attribute interpolation
+    {
+        let a = Point::new(0.0, 0.0);
+        let b = Point::new(10.0, 0.0);
+        let c = Point::new(0.0, 10.0);
+        let x1 = Point::new(5.0, 0.0);
+        let x2 = Point::new(5.0, 5.0);
+
+        let fmt = MeshFormat::create(
+            &[
+                (AttributeType::Float2Unpacked, AttributeId::Position),
+                (AttributeType::Float1Unpacked, AttributeId::Custom0),
+                (AttributeType::Float4Unpacked, AttributeId::Custom1),
+            ],
+            IndexFormat::Bit32Unpacked16BitPacked,
+        )
+        .unwrap();
+        let mut ma = MutableMesh::new(fmt);
+        for p in [a, b, c] {
+            ma.append_vertex(p);
+        }
+        ma.append_triangle_indices([0, 1, 2]);
+        ma.set_float_vertex_attribute(0, 1, SmallArray::from_slice(&[0.0]));
+        ma.set_float_vertex_attribute(1, 1, SmallArray::from_slice(&[10.0]));
+        ma.set_float_vertex_attribute(2, 1, SmallArray::from_slice(&[20.0]));
+        ma.set_float_vertex_attribute(0, 2, SmallArray::from_slice(&[1.0, 0.0, 0.0, 1.0]));
+        ma.set_float_vertex_attribute(1, 2, SmallArray::from_slice(&[0.0, 1.0, 0.0, 1.0]));
+        ma.set_float_vertex_attribute(2, 2, SmallArray::from_slice(&[0.0, 0.0, 1.0, 1.0]));
+        let pm_a = PartitionedMesh::from_mutable_mesh(&ma, &[&[0, 2, 1][..]], &[], &[]).unwrap();
+
+        let mut mb = MutableMesh::default();
+        for p in [Point::new(0.0, 0.0), Point::new(20.0, 0.0), Point::new(0.0, 20.0)] {
+            mb.append_vertex(p);
+        }
+        mb.append_triangle_indices([0, 1, 2]);
+        let pm_b = PartitionedMesh::from_mutable_mesh(&mb, &[&[0, 2, 1][..]], &[], &[]).unwrap();
+
+        let res = subtract(
+            &pm_a,
+            AffineTransform::IDENTITY,
+            &pm_b,
+            AffineTransform::translate(Vec2::new(5.0, -5.0)),
+            0.1,
+        )
+        .unwrap();
+        assert_eq!(total_verts_and_tris(&res), (4, 2));
+        assert_eq!(res.outline_count(0), 1);
+        assert!(is_cyclic_perm_points(&outline_points(&res, 0, 0), &[a, c, x2, x1]));
+
+        let rm = &res.render_group_meshes(0)[0];
+        let idx_x1 = find_mesh_vertex_near(rm, x1).unwrap();
+        let idx_x2 = find_mesh_vertex_near(rm, x2).unwrap();
+        assert!((rm.float_vertex_attribute(idx_x1, 1)[0] - 5.0).abs() < 1e-4);
+        assert!((rm.float_vertex_attribute(idx_x1, 2)[0] - 0.5).abs() < 1e-4);
+        assert!((rm.float_vertex_attribute(idx_x1, 2)[1] - 0.5).abs() < 1e-4);
+        assert!((rm.float_vertex_attribute(idx_x2, 1)[0] - 15.0).abs() < 1e-4);
+        assert!((rm.float_vertex_attribute(idx_x2, 2)[1] - 0.5).abs() < 1e-4);
+        assert!((rm.float_vertex_attribute(idx_x2, 2)[2] - 0.5).abs() < 1e-4);
+    }
+
+    // 3. InterpolatedAttributesStayInRange (thin triangle clamping regression)
+    {
+        let fmt = MeshFormat::create(
+            &[
+                (AttributeType::Float2Unpacked, AttributeId::Position),
+                (
+                    AttributeType::Float2PackedInFourUnsignedBytesX12Y20,
+                    AttributeId::SurfaceUv,
+                ),
+            ],
+            IndexFormat::Bit32Unpacked16BitPacked,
+        )
+        .unwrap();
+        let mut ma = MutableMesh::new(fmt);
+        for p in [
+            Point::new(1.0, -1.0),
+            Point::new(1.0, 0.0),
+            Point::new(-590.387_7, -598.668),
+        ] {
+            ma.append_vertex(p);
+        }
+        ma.append_triangle_indices([0, 1, 2]);
+        ma.set_float_vertex_attribute(1, 1, SmallArray::from_slice(&[0.0, 1.0]));
+        let pm_a = PartitionedMesh::from_mutable_mesh(&ma, &[], &[], &[]).unwrap();
+
+        let mut mb = MutableMesh::default();
+        for p in [
+            Point::new(-170.558_6, -1.0),
+            Point::new(0.0, -7_582.411_6),
+            Point::new(-10_000.0, -1.0),
+        ] {
+            mb.append_vertex(p);
+        }
+        mb.append_triangle_indices([0, 1, 2]);
+        let pm_b = PartitionedMesh::from_mutable_mesh(&mb, &[&[0, 1, 2][..]], &[], &[]).unwrap();
+
+        assert!(
+            subtract(&pm_a, AffineTransform::IDENTITY, &pm_b, AffineTransform::IDENTITY, 1e-4)
+                .is_ok()
+        );
+    }
+
+    // 4. VertexWelding across extreme-aspect shared edge
+    {
+        let mut ma = MutableMesh::default();
+        for p in [
+            Point::new(0.0, 0.0),
+            Point::new(-5.0, -1e6),
+            Point::new(0.0, -1e6),
+            Point::new(5.0, -1e6),
+        ] {
+            ma.append_vertex(p);
+        }
+        ma.append_triangle_indices([0, 1, 2]);
+        ma.append_triangle_indices([0, 2, 3]);
+        let pm_a = PartitionedMesh::from_mutable_mesh(&ma, &[&[0, 3, 2, 1][..]], &[], &[]).unwrap();
+
+        let mut mb = MutableMesh::default();
+        for p in [
+            Point::new(-3.0, -2.0),
+            Point::new(3.0, -2.0),
+            Point::new(3.0, 2.0),
+            Point::new(-3.0, 2.0),
+        ] {
+            mb.append_vertex(p);
+        }
+        mb.append_triangle_indices([0, 1, 2]);
+        mb.append_triangle_indices([0, 2, 3]);
+        let pm_b = PartitionedMesh::from_mutable_mesh(&mb, &[&[0, 3, 2, 1][..]], &[], &[]).unwrap();
+
+        let res = subtract(&pm_a, AffineTransform::IDENTITY, &pm_b, AffineTransform::IDENTITY, 0.1)
+            .unwrap();
+        assert_eq!(total_verts_and_tris(&res), (6, 4));
+    }
+
+    // 5. DegenerateTriangle filtering without seams
+    {
+        let (a, b, c, d, c_prime) = (
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+            Point::new(10.0, 10.0),
+            Point::new(0.0, 10.0),
+            Point::new(10.0, 10.0),
+        );
+        let mut ma = MutableMesh::default();
+        for p in [a, b, c, d, c_prime] {
+            ma.append_vertex(p);
+        }
+        ma.append_triangle_indices([2, 0, 1]);
+        ma.append_triangle_indices([4, 3, 0]);
+        ma.append_triangle_indices([2, 4, 0]); // degenerate
+        let pm_a = PartitionedMesh::from_mutable_mesh(&ma, &[], &[], &[]).unwrap();
+
+        let mut mb = MutableMesh::default();
+        for p in [
+            Point::new(5.0, -5.0),
+            Point::new(15.0, -5.0),
+            Point::new(15.0, 15.0),
+            Point::new(5.0, 15.0),
+        ] {
+            mb.append_vertex(p);
+        }
+        mb.append_triangle_indices([0, 1, 2]);
+        mb.append_triangle_indices([0, 2, 3]);
+        let pm_b = PartitionedMesh::from_mutable_mesh(&mb, &[&[0, 3, 2, 1][..]], &[], &[]).unwrap();
+
+        let res = subtract(&pm_a, AffineTransform::IDENTITY, &pm_b, AffineTransform::IDENTITY, 0.1)
+            .unwrap();
+        assert_eq!(total_verts_and_tris(&res), (5, 3));
+        assert_eq!(res.outline_count(0), 1);
+        assert!(is_cyclic_perm_points(
+            &outline_points(&res, 0, 0),
+            &[
+                a,
+                d,
+                Point::new(5.0, 10.0),
+                Point::new(5.0, 5.0),
+                Point::new(5.0, 0.0)
+            ]
+        ));
+    }
+
+    // 6. UpdatesAntiAliasingAttributes + FullDeleted + MultipleCoats + Non-linear AttributeInterpolation
+    {
+        let aa_fmt = MeshFormat::create(
+            &[
+                (AttributeType::Float2Unpacked, AttributeId::Position),
+                (AttributeType::Float2Unpacked, AttributeId::SideDerivative),
+                (AttributeType::Float1Unpacked, AttributeId::SideLabel),
+                (AttributeType::Float2Unpacked, AttributeId::ForwardDerivative),
+                (AttributeType::Float1Unpacked, AttributeId::ForwardLabel),
+            ],
+            IndexFormat::Bit32Unpacked16BitPacked,
+        )
+        .unwrap();
+        let mut ma = MutableMesh::new(aa_fmt);
+        for p in [
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+            Point::new(10.0, 10.0),
+            Point::new(0.0, 10.0),
+        ] {
+            ma.append_vertex(p);
+        }
+        ma.append_triangle_indices([0, 1, 2]);
+        ma.append_triangle_indices([0, 2, 3]);
+        ma.set_float_vertex_attribute(0, 2, SmallArray::from_slice(&[-127.0]));
+        ma.set_float_vertex_attribute(0, 4, SmallArray::from_slice(&[-127.0]));
+        ma.set_float_vertex_attribute(1, 2, SmallArray::from_slice(&[127.0]));
+        ma.set_float_vertex_attribute(1, 4, SmallArray::from_slice(&[-127.0]));
+        ma.set_float_vertex_attribute(2, 2, SmallArray::from_slice(&[127.0]));
+        ma.set_float_vertex_attribute(2, 4, SmallArray::from_slice(&[127.0]));
+        ma.set_float_vertex_attribute(3, 2, SmallArray::from_slice(&[-127.0]));
+        ma.set_float_vertex_attribute(3, 4, SmallArray::from_slice(&[127.0]));
+        for i in 0..4 {
+            ma.set_float_vertex_attribute(i, 1, SmallArray::from_slice(&[10.0, 0.0]));
+            ma.set_float_vertex_attribute(i, 3, SmallArray::from_slice(&[0.0, 10.0]));
+        }
+        let pm_a = PartitionedMesh::from_mutable_mesh(&ma, &[&[0, 3, 2, 1][..]], &[], &[]).unwrap();
+
+        let mut mb_half = MutableMesh::default();
+        for p in [
+            Point::new(5.0, -5.0),
+            Point::new(15.0, -5.0),
+            Point::new(15.0, 15.0),
+            Point::new(5.0, 15.0),
+        ] {
+            mb_half.append_vertex(p);
+        }
+        mb_half.append_triangle_indices([0, 1, 2]);
+        mb_half.append_triangle_indices([0, 2, 3]);
+        let pm_b_half =
+            PartitionedMesh::from_mutable_mesh(&mb_half, &[&[0, 3, 2, 1][..]], &[], &[]).unwrap();
+
+        let res = subtract(
+            &pm_a,
+            AffineTransform::IDENTITY,
+            &pm_b_half,
+            AffineTransform::IDENTITY,
+            0.1,
+        )
+        .unwrap();
+        let rm = &res.render_group_meshes(0)[0];
+        let x2_idx = find_mesh_vertex_near(rm, Point::new(5.0, 5.0)).unwrap();
+        assert_ne!(rm.float_vertex_attribute(x2_idx, 2)[0], 0.0);
+        let sd = rm.float_vertex_attribute(x2_idx, 1);
+        assert!(sd[0] != 0.0 || sd[1] != 0.0);
+
+        // FullDeleted
+        let mut mb_full = MutableMesh::default();
+        for p in [
+            Point::new(-5.0, -5.0),
+            Point::new(15.0, -5.0),
+            Point::new(15.0, 15.0),
+            Point::new(-5.0, 15.0),
+        ] {
+            mb_full.append_vertex(p);
+        }
+        mb_full.append_triangle_indices([0, 1, 2]);
+        mb_full.append_triangle_indices([0, 2, 3]);
+        let pm_b_full =
+            PartitionedMesh::from_mutable_mesh(&mb_full, &[&[0, 3, 2, 1][..]], &[], &[]).unwrap();
+        let full_res = subtract(
+            &pm_a,
+            AffineTransform::IDENTITY,
+            &pm_b_full,
+            AffineTransform::IDENTITY,
+            0.1,
+        )
+        .unwrap();
+        assert_eq!(total_verts_and_tris(&full_res), (0, 0));
+        assert_eq!(full_res.outline_count(0), 0);
+
+        // Singular transforms return Err
+        let singular = AffineTransform::scale(0.0);
+        assert!(subtract(&pm_a, singular, &pm_b_half, AffineTransform::IDENTITY, 0.1).is_err());
+        assert!(subtract(&pm_a, AffineTransform::IDENTITY, &pm_b_half, singular, 0.1).is_err());
+    }
+
+    // 7. MultipleCoats
+    {
+        let mut m0 = MutableMesh::default();
+        for p in [
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+            Point::new(10.0, 10.0),
+            Point::new(0.0, 10.0),
+        ] {
+            m0.append_vertex(p);
+        }
+        m0.append_triangle_indices([0, 1, 2]);
+        m0.append_triangle_indices([0, 2, 3]);
+
+        let mut m1 = MutableMesh::default();
+        for p in [
+            Point::new(2.0, 2.0),
+            Point::new(8.0, 2.0),
+            Point::new(8.0, 8.0),
+            Point::new(2.0, 8.0),
+        ] {
+            m1.append_vertex(p);
+        }
+        m1.append_triangle_indices([0, 1, 2]);
+        m1.append_triangle_indices([0, 2, 3]);
+
+        let out = [0u32, 3, 2, 1];
+        let pm_a = PartitionedMesh::from_mutable_mesh_groups(&[
+            MutableMeshGroup {
+                mesh: &m0,
+                outlines: &[&out],
+                omit_attributes: &[],
+                packing_params: &[],
+            },
+            MutableMeshGroup {
+                mesh: &m1,
+                outlines: &[&out],
+                omit_attributes: &[],
+                packing_params: &[],
+            },
+        ])
+        .unwrap();
+
+        let mut mb = MutableMesh::default();
+        for p in [
+            Point::new(5.0, -5.0),
+            Point::new(15.0, -5.0),
+            Point::new(15.0, 25.0),
+            Point::new(5.0, 25.0),
+        ] {
+            mb.append_vertex(p);
+        }
+        mb.append_triangle_indices([0, 1, 2]);
+        mb.append_triangle_indices([0, 2, 3]);
+        let pm_b = PartitionedMesh::from_mutable_mesh(&mb, &[&out[..]], &[], &[]).unwrap();
+
+        let res = subtract(&pm_a, AffineTransform::IDENTITY, &pm_b, AffineTransform::IDENTITY, 0.1)
+            .unwrap();
+        assert_eq!(res.render_group_count(), 2);
+        assert_eq!(res.render_group_meshes(0)[0].triangle_count(), 3);
+        assert_eq!(res.render_group_meshes(0)[0].vertex_count(), 5);
+        assert_eq!(res.render_group_meshes(1)[0].triangle_count(), 3);
+        assert_eq!(res.render_group_meshes(1)[0].vertex_count(), 5);
+    }
+
+    // 8. AttributeInterpolation across interior test points
+    {
+        let fmt = MeshFormat::create(
+            &[
+                (AttributeType::Float2Unpacked, AttributeId::Position),
+                (AttributeType::Float1Unpacked, AttributeId::Custom0),
+            ],
+            IndexFormat::Bit32Unpacked16BitPacked,
+        )
+        .unwrap();
+        let mut ma = MutableMesh::new(fmt);
+        let verts = [
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+            Point::new(10.0, 10.0),
+            Point::new(0.0, 10.0),
+        ];
+        for (i, &p) in verts.iter().enumerate() {
+            ma.append_vertex(p);
+            ma.set_float_vertex_attribute(i as u32, 1, SmallArray::from_slice(&[p.y * p.y]));
+        }
+        ma.append_triangle_indices([2, 0, 1]);
+        ma.append_triangle_indices([2, 3, 0]);
+        let pm_a = PartitionedMesh::from_mutable_mesh(&ma, &[], &[], &[]).unwrap();
+
+        let mut mb = MutableMesh::default();
+        for p in [
+            Point::new(5.0, -5.0),
+            Point::new(15.0, -5.0),
+            Point::new(15.0, 15.0),
+            Point::new(5.0, 15.0),
+        ] {
+            mb.append_vertex(p);
+        }
+        mb.append_triangle_indices([0, 1, 2]);
+        mb.append_triangle_indices([0, 2, 3]);
+        let pm_b = PartitionedMesh::from_mutable_mesh(&mb, &[&[0, 3, 2, 1][..]], &[], &[]).unwrap();
+
+        let res = subtract(&pm_a, AffineTransform::IDENTITY, &pm_b, AffineTransform::IDENTITY, 0.1)
+            .unwrap();
+        assert_eq!(total_verts_and_tris(&res), (5, 3));
+
+        let sample_attr = |pm: &PartitionedMesh, p: Point| -> Option<f32> {
+            for mesh in pm.render_group_meshes(0) {
+                for t in 0..mesh.triangle_count() {
+                    let tri: Triangle = mesh.get_triangle(t);
+                    if !tri.contains(p) {
+                        continue;
+                    }
+                    if let Some(bc) = get_barycentric_coordinates(tri, p) {
+                        let idx = mesh.triangle_indices(t);
+                        let v0 = mesh.float_vertex_attribute(idx[0], 1)[0];
+                        let v1 = mesh.float_vertex_attribute(idx[1], 1)[0];
+                        let v2 = mesh.float_vertex_attribute(idx[2], 1)[0];
+                        return Some(bc[0] * v0 + bc[1] * v1 + bc[2] * v2);
+                    }
+                }
+            }
+            None
+        };
+
+        for p in [
+            Point::new(1.0, 1.0),
+            Point::new(2.0, 3.0),
+            Point::new(4.0, 4.0),
+            Point::new(0.5, 9.5),
+            Point::new(4.5, 5.0),
+            Point::new(2.5, 7.5),
+        ] {
+            let orig = sample_attr(&pm_a, p).unwrap();
+            let sub = sample_attr(&res, p).unwrap();
+            assert!((orig - sub).abs() < 1e-4, "attr mismatch at {p:?}: {orig} vs {sub}");
+        }
+    }
+}
+
+#[test]
+fn upstream_stroke_segmentation_suite_and_rtree_scale() {
+    use crate::geometry::partitioned_mesh::MutableMeshGroup;
+    use crate::geometry::{AffineTransform, MutableMesh, PartitionedMesh};
+    use crate::strokes::internal::stroke_segmentation::segment_spatially;
+
+    // 1. Empty mesh
+    assert!(
+        segment_spatially(&PartitionedMesh::default(), AffineTransform::IDENTITY, 1.0)
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Two triangles separated by 10.0 + transform scaling
+    let mut mm = MutableMesh::default();
+    for p in [
+        Point::new(0.0, 0.0),
+        Point::new(10.0, 0.0),
+        Point::new(0.0, 10.0),
+        Point::new(20.0, 0.0),
+        Point::new(30.0, 0.0),
+        Point::new(20.0, 10.0),
+    ] {
+        mm.append_vertex(p);
+    }
+    mm.append_triangle_indices([0, 1, 2]);
+    mm.append_triangle_indices([3, 4, 5]);
+    let pm = PartitionedMesh::from_mutable_mesh(&mm, &[], &[], &[]).unwrap();
+
+    assert_eq!(segment_spatially(&pm, AffineTransform::IDENTITY, 1.0).unwrap().len(), 2);
+    assert_eq!(segment_spatially(&pm, AffineTransform::IDENTITY, 25.0).unwrap().len(), 1);
+    assert_eq!(segment_spatially(&pm, AffineTransform::IDENTITY, -1.0).unwrap().len(), 2);
+    assert_eq!(segment_spatially(&pm, AffineTransform::scale(0.05), 1.0).unwrap().len(), 1);
+    assert_eq!(segment_spatially(&pm, AffineTransform::scale_xy(0.1, 10.0), 1.0).unwrap().len(), 1);
+    assert_eq!(segment_spatially(&pm, AffineTransform::scale_xy(10.0, 1.0), 25.0).unwrap().len(), 2);
+
+    // 3. MultipleCoats (separate and bridged by coat 1)
+    let mut coat0_far = MutableMesh::default();
+    for p in [
+        Point::new(0.0, 0.0),
+        Point::new(10.0, 0.0),
+        Point::new(0.0, 10.0),
+        Point::new(40.0, 0.0),
+        Point::new(50.0, 0.0),
+        Point::new(40.0, 10.0),
+    ] {
+        coat0_far.append_vertex(p);
+    }
+    coat0_far.append_triangle_indices([0, 1, 2]);
+    coat0_far.append_triangle_indices([3, 4, 5]);
+
+    let mut coat1_bridge = MutableMesh::default();
+    for p in [
+        Point::new(20.0, 0.0),
+        Point::new(30.0, 0.0),
+        Point::new(20.0, 10.0),
+    ] {
+        coat1_bridge.append_vertex(p);
+    }
+    coat1_bridge.append_triangle_indices([0, 1, 2]);
+
+    let bridged = PartitionedMesh::from_mutable_mesh_groups(&[
+        MutableMeshGroup {
+            mesh: &coat0_far,
+            outlines: &[],
+            omit_attributes: &[],
+            packing_params: &[],
+        },
+        MutableMeshGroup {
+            mesh: &coat1_bridge,
+            outlines: &[],
+            omit_attributes: &[],
+            packing_params: &[],
+        },
+    ])
+    .unwrap();
+    // Coat 1 bridges the two distant triangles in coat 0 when tolerance = 15!
+    assert_eq!(
+        segment_spatially(&bridged, AffineTransform::IDENTITY, 15.0)
+            .unwrap()
+            .len(),
+        1
+    );
+    // With tolerance = 1, all 3 triangles remain separate components!
+    assert_eq!(
+        segment_spatially(&bridged, AffineTransform::IDENTITY, 1.0)
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // 4. StaticRTree scalability check: 2,500 triangles across 50 disjoint clusters
+    let mut big = MutableMesh::default();
+    for cluster in 0..50u32 {
+        let base_x = (cluster % 10) as f32 * 200.0;
+        let base_y = (cluster / 10) as f32 * 200.0;
+        for strip in 0..50u32 {
+            let x = base_x + strip as f32 * 0.5;
+            let v0 = big.vertex_count();
+            big.append_vertex(Point::new(x, base_y));
+            big.append_vertex(Point::new(x + 0.4, base_y));
+            big.append_vertex(Point::new(x + 0.2, base_y + 1.0));
+            big.append_triangle_indices([v0, v0 + 1, v0 + 2]);
+        }
+    }
+    let big_pm = PartitionedMesh::from_mutable_mesh(&big, &[], &[], &[]).unwrap();
+    let split = segment_spatially(&big_pm, AffineTransform::IDENTITY, 0.25).unwrap();
+    assert_eq!(split.len(), 50);
+}
+
+#[test]
+fn upstream_stroke_time_behaviors_and_in_progress_contracts() {
+    use crate::brush::{
+        BehaviorNode, Brush, BrushBehavior, BrushCoat, BrushFamily, BrushPaint, BrushTip,
+        ConstantNode, EasingFunction, EasingParameters, InputModel, Interpolation,
+        InterpolationNode, LinearEasing, OutOfRange, PredefinedEasing, ResponseNode,
+        SlidingWindowModel, Source, SourceNode, Target, TargetNode,
+    };
+    use crate::color::Color;
+    use crate::geometry::PartitionedMesh;
+    use crate::strokes::{InProgressStroke, RetainAttributes, Stroke};
+
+    // Default-constructed InProgressStroke invariants
+    {
+        let ips = InProgressStroke::new();
+        assert!(ips.brush().is_none());
+        assert!(ips.inputs().is_empty());
+        assert_eq!(ips.brush_coat_count(), 0);
+        assert!(ips.updated_region().is_empty());
+        assert!(ips.inputs_are_finished());
+        assert!(!ips.needs_update());
+        assert!(!ips.changes_with_time());
+    }
+
+    // Combined TimeFromInputToStrokeEnd + TimeSinceStrokeEnd: Stroke::new matches
+    // both batch and single-input-at-a-time incremental InProgressStroke!
+    let combined_behavior = BrushBehavior {
+        nodes: vec![
+            BehaviorNode::Constant(ConstantNode { value: 0.5 }),
+            BehaviorNode::Source(SourceNode {
+                source: Source::TimeFromInputToStrokeEndInSeconds,
+                source_out_of_range_behavior: OutOfRange::Repeat,
+                source_value_range: [0.0, 0.5],
+            }),
+            BehaviorNode::Source(SourceNode {
+                source: Source::TimeSinceStrokeEndInSeconds,
+                source_out_of_range_behavior: OutOfRange::Clamp,
+                source_value_range: [0.0, 0.9],
+            }),
+            BehaviorNode::Response(ResponseNode {
+                response_curve: EasingFunction {
+                    parameters: EasingParameters::Predefined(PredefinedEasing::EaseOut),
+                },
+            }),
+            BehaviorNode::Interpolation(InterpolationNode {
+                interpolation: Interpolation::Lerp,
+            }),
+            BehaviorNode::Response(ResponseNode {
+                response_curve: EasingFunction {
+                    parameters: EasingParameters::Linear(LinearEasing {
+                        points: vec![
+                            Point::new(0.25, 1.0),
+                            Point::new(0.5, 0.0),
+                            Point::new(0.75, 1.0),
+                            Point::new(1.0, 0.0),
+                        ],
+                    }),
+                },
+            }),
+            BehaviorNode::Response(ResponseNode {
+                response_curve: EasingFunction {
+                    parameters: EasingParameters::Predefined(PredefinedEasing::EaseInOut),
+                },
+            }),
+            BehaviorNode::Target(TargetNode {
+                target: Target::SizeMultiplier,
+                target_modifier_range: [0.75, 1.25],
+            }),
+        ],
+        ..BrushBehavior::default()
+    };
+
+    let timed_family = BrushFamily::create_with_coats(
+        vec![BrushCoat {
+            tip: BrushTip {
+                behaviors: vec![combined_behavior],
+                ..BrushTip::default()
+            },
+            paint_preferences: vec![BrushPaint::default()],
+        }],
+        InputModel::SlidingWindow(SlidingWindowModel::default()),
+        Default::default(),
+    )
+    .unwrap();
+    let timed_brush = Brush::create(timed_family, Color::black(), 12.0, 0.1).unwrap();
+
+    let timed_inputs = StrokeInputBatch::create(
+        &(0..10)
+            .map(|i| StrokeInput {
+                tool_type: ToolType::Stylus,
+                position: Point::new(i as f32 * 10.0, (i as f32 * 0.5).sin() * 15.0),
+                elapsed_time: Duration32::millis(i as f32 * 50.0),
+                pressure: 0.5,
+                ..StrokeInput::default()
+            })
+            .collect::<Vec<_>>(),
+        0,
+        0.0,
+    )
+    .unwrap();
+
+    let mut incremental = InProgressStroke::new();
+    incremental.start(&timed_brush, 0, 0.0);
+    assert!(incremental.changes_with_time());
+    for i in 0..timed_inputs.len() {
+        let single = StrokeInputBatch::create(&[timed_inputs.get(i)], 0, 0.0).unwrap();
+        incremental
+            .enqueue_inputs(&single, &StrokeInputBatch::new())
+            .unwrap();
+        if i + 1 == timed_inputs.len() {
+            incremental.finish_inputs();
+        }
+        incremental
+            .update_shape(timed_inputs.get(i).elapsed_time)
+            .unwrap();
+        assert!(!incremental.updated_region().is_empty());
+        incremental.reset_updated_region();
+        assert!(incremental.updated_region().is_empty());
+    }
+    // Decreasing elapsed time must fail without mutating stroke state
+    assert!(incremental.update_shape(Duration32::millis(10.0)).is_err());
+    incremental.update_shape(Duration32::INFINITE).unwrap();
+    let from_incremental = incremental.copy_to_stroke(RetainAttributes::UsedByThisBrush);
+
+    let direct = Stroke::new(timed_brush.clone(), timed_inputs.clone());
+    assert_eq!(
+        total_verts_and_tris(direct.shape()),
+        total_verts_and_tris(from_incremental.shape())
+    );
+    assert_eq!(
+        direct.shape().bounds().as_rect(),
+        from_incremental.shape().bounds().as_rect()
+    );
+
+    // Changing only brush color preserves shape pointer identity; changing size regenerates!
+    let mut mutable_stroke = direct;
+    let orig_shape: PartitionedMesh = mutable_stroke.shape().clone();
+    let red_brush = Brush::create(
+        timed_brush.family().clone(),
+        Color::red(),
+        timed_brush.size(),
+        timed_brush.epsilon(),
+    )
+    .unwrap();
+    mutable_stroke.set_brush(red_brush);
+    assert_eq!(mutable_stroke.shape(), &orig_shape);
+
+    mutable_stroke.set_brush_size(6.0).unwrap();
+    assert_ne!(mutable_stroke.shape(), &orig_shape);
+}
+
+
+#[test]
+fn upstream_stroke_anti_aliasing_suite() {
+    use std::collections::HashMap;
+    use crate::geometry::mesh_format::{AttributeType, IndexFormat, MeshFormat};
+    use crate::strokes::internal::stroke_anti_aliasing::{
+        compute_derivatives_and_margins, compute_outlines_and_labels,
+    };
+    use crate::types::SmallArray;
+
+    let aa_fmt = MeshFormat::create(
+        &[
+            (AttributeType::Float2Unpacked, AttributeId::Position),
+            (AttributeType::Float2Unpacked, AttributeId::SideDerivative),
+            (AttributeType::Float1Unpacked, AttributeId::SideLabel),
+            (AttributeType::Float2Unpacked, AttributeId::ForwardDerivative),
+            (AttributeType::Float1Unpacked, AttributeId::ForwardLabel),
+        ],
+        IndexFormat::Bit32Unpacked16BitPacked,
+    )
+    .unwrap();
+
+    // 1. EmptyMesh (vertices without triangles)
+    {
+        let mut mesh = MutableMesh::new(aa_fmt);
+        for p in [Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(0.0, 1.0)] {
+            mesh.append_vertex(p);
+        }
+        assert!(compute_outlines_and_labels(&mut mesh, &[]).is_empty());
+    }
+
+    // 2. WithoutAntiAliasingAttributes still computes exact CW outline
+    {
+        let mut mesh = MutableMesh::default();
+        for p in [Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)] {
+            mesh.append_vertex(p);
+        }
+        mesh.append_triangle_indices([0, 1, 2]);
+        let outlines = compute_outlines_and_labels(&mut mesh, &[]);
+        assert_eq!(outlines.len(), 1);
+        assert_eq!(outlines[0].len(), 3);
+        let pts: Vec<Point> = outlines[0].iter().map(|&i| mesh.vertex_position(i)).collect();
+        assert!(is_cyclic_perm_points(
+            &pts,
+            &[Point::new(0.0, 0.0), Point::new(0.0, 10.0), Point::new(10.0, 0.0)]
+        ));
+        compute_derivatives_and_margins(&mut mesh, &[]);
+        assert_eq!(mesh.vertex_count(), 3);
+    }
+
+    // 3. NoMislabeledInteriorEdges on a multi-triangle quad grid after recomputing AA
+    {
+        let mut mesh = MutableMesh::new(aa_fmt);
+        // 3x2 grid of vertices -> 2x1 quads -> 4 triangles
+        for y in 0..2 {
+            for x in 0..3 {
+                mesh.append_vertex(Point::new(x as f32 * 10.0, y as f32 * 10.0));
+            }
+        }
+        mesh.append_triangle_indices([0, 1, 4]);
+        mesh.append_triangle_indices([0, 4, 3]);
+        mesh.append_triangle_indices([1, 2, 5]);
+        mesh.append_triangle_indices([1, 5, 4]);
+        for v in 0..mesh.vertex_count() {
+            mesh.set_float_vertex_attribute(v, 1, SmallArray::from_slice(&[5.0, 0.0]));
+            mesh.set_float_vertex_attribute(v, 3, SmallArray::from_slice(&[0.0, 5.0]));
+        }
+        let outlines = compute_outlines_and_labels(&mut mesh, &[]);
+        assert_eq!(outlines.len(), 1);
+        compute_derivatives_and_margins(&mut mesh, &[]);
+
+        let mut edge_counts: HashMap<(u32, u32), usize> = HashMap::new();
+        for t in 0..mesh.triangle_count() {
+            let tri = mesh.triangle_indices(t);
+            for k in 0..3 {
+                let u = tri[k];
+                let v = tri[(k + 1) % 3];
+                let key = if u < v { (u, v) } else { (v, u) };
+                *edge_counts.entry(key).or_default() += 1;
+            }
+        }
+        for ((u, v), count) in edge_counts {
+            if count < 2 {
+                continue;
+            }
+            let su = mesh.float_vertex_attribute(u, 2)[0];
+            let sv = mesh.float_vertex_attribute(v, 2)[0];
+            let fu = mesh.float_vertex_attribute(u, 4)[0];
+            let fv = mesh.float_vertex_attribute(v, 4)[0];
+            let same_side = (su > 0.0 && sv > 0.0) || (su < 0.0 && sv < 0.0);
+            let same_fwd = (fu > 0.0 && fv > 0.0) || (fu < 0.0 && fv < 0.0);
+            assert!(
+                !(same_side || same_fwd),
+                "interior edge ({u}, {v}) mislabeled: side=({su},{sv}) fwd=({fu},{fv})"
+            );
+        }
+    }
+}
+
+#[test]
+fn upstream_brush_behavior_all_nodes_and_extruder_hairpins() {
+    use crate::brush::brush_behavior::{
+        BinaryOp, BinaryOpNode, ConstantNode, EnabledToolTypes, Interpolation, InterpolationNode,
+        PolarTarget, PolarTargetNode, ToolTypeFilterNode,
+    };
+
+    // Exercise ALL 11 BehaviorNode variants together in one validated brush:
+    // Source, Constant, Noise, ToolTypeFilter, Damping, Response,
+    // BinaryOp, Interpolation, Integral, Target, PolarTarget!
+    let behaviors = vec![
+        // 1. Damping + BinaryOp + Target (SizeMultiplier)
+        BrushBehavior {
+            nodes: vec![
+                BehaviorNode::Source(SourceNode {
+                    source: Source::NormalizedPressure,
+                    source_out_of_range_behavior: OutOfRange::Clamp,
+                    source_value_range: [0.0, 1.0],
+                }),
+                BehaviorNode::Damping(DampingNode {
+                    damp_over: ProgressDomain::TimeInSeconds,
+                    strength: 0.02,
+                }),
+                BehaviorNode::Constant(ConstantNode { value: 0.5 }),
+                BehaviorNode::BinaryOp(BinaryOpNode {
+                    operation: BinaryOp::Product,
+                }),
+                BehaviorNode::Target(TargetNode {
+                    target: Target::SizeMultiplier,
+                    target_modifier_range: [0.5, 1.5],
+                }),
+            ],
+            ..BrushBehavior::default()
+        },
+        // 2. Integral + Noise + PolarTarget
+        BrushBehavior {
+            nodes: vec![
+                BehaviorNode::Source(SourceNode {
+                    source: Source::DistanceTraveledInMultiplesOfBrushSize,
+                    source_out_of_range_behavior: OutOfRange::Repeat,
+                    source_value_range: [0.0, 4.0],
+                }),
+                BehaviorNode::Integral(IntegralNode {
+                    integrate_over: ProgressDomain::TimeInSeconds,
+                    integral_value_range: [0.0, 1.0],
+                    integral_out_of_range_behavior: OutOfRange::Mirror,
+                }),
+                BehaviorNode::Noise(NoiseNode {
+                    seed: 77,
+                    vary_over: ProgressDomain::DistanceInMultiplesOfBrushSize,
+                    base_period: 1.0,
+                }),
+                BehaviorNode::PolarTarget(PolarTargetNode {
+                    target: PolarTarget::PositionOffsetRelativeInRadiansAndMultiplesOfBrushSize,
+                    angle_range: [-0.5, 0.5],
+                    magnitude_range: [0.0, 0.3],
+                }),
+            ],
+            ..BrushBehavior::default()
+        },
+        // 3. ToolTypeFilter + Interpolation + Response + Target
+        BrushBehavior {
+            nodes: vec![
+                BehaviorNode::Source(SourceNode {
+                    source: Source::TiltInRadians,
+                    source_out_of_range_behavior: OutOfRange::Clamp,
+                    source_value_range: [0.0, 1.0],
+                }),
+                BehaviorNode::ToolTypeFilter(ToolTypeFilterNode {
+                    enabled_tool_types: EnabledToolTypes {
+                        stylus: true,
+                        ..EnabledToolTypes::default()
+                    },
+                }),
+                BehaviorNode::Constant(ConstantNode { value: 0.25 }),
+                BehaviorNode::Constant(ConstantNode { value: 0.85 }),
+                BehaviorNode::Interpolation(InterpolationNode {
+                    interpolation: Interpolation::Lerp,
+                }),
+                BehaviorNode::Response(ResponseNode {
+                    response_curve: EasingFunction {
+                        parameters: EasingParameters::Predefined(PredefinedEasing::EaseInOut),
+                    },
+                }),
+                BehaviorNode::Target(TargetNode {
+                    target: Target::OpacityMultiplier,
+                    target_modifier_range: [0.6, 1.0],
+                }),
+            ],
+            ..BrushBehavior::default()
+        },
+    ];
+
+    let family = BrushFamily::create_with_coats(
+        vec![BrushCoat {
+            tip: BrushTip {
+                scale: Vec2::new(1.0, 0.5),
+                corner_rounding: 0.3,
+                slant: Angle::radians(0.1),
+                pinch: 0.2,
+                behaviors,
+                ..BrushTip::default()
+            },
+            paint_preferences: vec![BrushPaint::default()],
+        }],
+        InputModel::Passthrough(PassthroughModel),
+        BrushFamilyMetadata::default(),
+    )
+    .unwrap();
+    let brush = Brush::create(family, Color::blue(), 14.0, 0.1).unwrap();
+
+    // Sharp 180-degree hairpin & self-crossing loop inputs
+    let hairpin_pts = [
+        Point::new(0.0, 0.0),
+        Point::new(30.0, 0.0),
+        Point::new(60.0, 0.0),
+        Point::new(30.0, 0.5), // sharp 180-degree reversal
+        Point::new(0.0, 1.0),
+        Point::new(30.0, 20.0),
+        Point::new(30.0, -20.0), // self-crossing
+        Point::new(50.0, 0.0),
+    ];
+    let inputs = StrokeInputBatch::create(
+        &hairpin_pts
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| StrokeInput {
+                tool_type: ToolType::Stylus,
+                position: p,
+                elapsed_time: Duration32::millis(i as f32 * 25.0),
+                stroke_unit_length: PhysicalDistance::centimeters(0.05),
+                pressure: 0.2 + 0.1 * (i as f32),
+                tilt: Angle::radians(0.2 + 0.05 * (i as f32)),
+                orientation: Angle::radians(0.3 * (i as f32)),
+                ..StrokeInput::default()
+            })
+            .collect::<Vec<_>>(),
+        1234,
+        0.0,
+    )
+    .unwrap();
+
+    let stroke = Stroke::new(brush, inputs);
+    let (v, t) = total_verts_and_tris(stroke.shape());
+    assert!(v > 10 && t > 10, "expected valid extruded hairpin mesh, got ({v}, {t})");
+    // Every triangle must have valid indices and non-negative area
+    for mesh in stroke.shape().meshes() {
+        for ti in 0..mesh.triangle_count() {
+            let tri = mesh.get_triangle(ti);
+            assert!(tri.signed_area() >= -1e-4, "flipped triangle {tri:?}");
+        }
+    }
+}

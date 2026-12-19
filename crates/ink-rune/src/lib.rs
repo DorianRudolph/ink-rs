@@ -21,7 +21,7 @@ pub mod renderer;
 pub mod texture_store;
 
 pub use headless::{HeadlessGpuContext, canvas_to_ndc_transform};
-pub use renderer::{RuneStrokeRenderer, RuneStrokeRendererOptions};
+pub use renderer::{RuneRendererStats, RuneStrokeRenderer, RuneStrokeRendererOptions};
 pub use texture_store::{AlphaType, RuneTextureStore};
 
 #[cfg(test)]
@@ -229,5 +229,132 @@ mod tests {
             "expected opaque textured stroke at center, got {:?}",
             &tex_pixels[center_idx..center_idx + 4]
         );
+    }
+
+    #[test]
+    fn headless_reuse_uniforms_bind_groups_wet_buffers_and_targets() {
+        let ctx = HeadlessGpuContext::new().expect("headless GPU context");
+        let mut renderer = RuneStrokeRenderer::new(
+            ctx.device.clone(),
+            ctx.queue.clone(),
+            None,
+            RuneStrokeRendererOptions {
+                color_format: TextureFormat::Rgba8UnormSrgb,
+                depth_stencil_format: Some(TextureFormat::Depth24PlusStencil8),
+                sample_count: Some(4),
+            },
+        )
+        .unwrap();
+
+        let width = 64u32;
+        let height = 64u32;
+        let target = ctx.create_render_target(width, height, TextureFormat::Rgba8UnormSrgb);
+        let canvas_to_ndc = canvas_to_ndc_transform(width as f32, height as f32);
+
+        let brush_red = Brush::create(
+            stock_brushes::marker(stock_brushes::MarkerVersion::default()),
+            Color::red(),
+            10.0,
+            0.1,
+        )
+        .unwrap();
+        let brush_blue = Brush::create(
+            stock_brushes::marker(stock_brushes::MarkerVersion::default()),
+            Color::blue(),
+            10.0,
+            0.1,
+        )
+        .unwrap();
+        let stroke_red = Stroke::new(brush_red.clone(), make_straight_inputs());
+        let stroke_blue = Stroke::new(brush_blue, make_straight_inputs());
+
+        let mut ips = InProgressStroke::new();
+        ips.start(&brush_red, 0, 0.0);
+        ips.enqueue_inputs(&make_straight_inputs(), &StrokeInputBatch::new())
+            .unwrap();
+        ips.finish_inputs();
+        ips.update_shape(Duration32::seconds(0.1)).unwrap();
+
+        // Warm-up frame: draws two distinct strokes (different transforms + colors
+        // in the same render pass, exercising dynamic uniform offsets) + one wet stroke.
+        let render_scene = |ren: &mut RuneStrokeRenderer, dy: f32| {
+            ren.render_to_texture(&target, Color::transparent(), |r, pass| {
+                r.draw_stroke(
+                    &stroke_red,
+                    AffineTransform::translate(Vec2::new(0.0, -14.0 + dy)),
+                    canvas_to_ndc,
+                    pass,
+                    Duration::ZERO,
+                )?;
+                r.draw_stroke(
+                    &stroke_blue,
+                    AffineTransform::translate(Vec2::new(0.0, 14.0 + dy)),
+                    canvas_to_ndc,
+                    pass,
+                    Duration::ZERO,
+                )?;
+                r.draw_in_progress_stroke(
+                    &ips,
+                    AffineTransform::translate(Vec2::new(0.0, dy)),
+                    canvas_to_ndc,
+                    pass,
+                    Duration::ZERO,
+                )
+            })
+            .unwrap();
+        };
+
+        render_scene(&mut renderer, 0.0);
+        let frame1_px = ctx.readback_rgba8(&target, width, height).unwrap();
+        let stats_after_frame1 = renderer.stats();
+        assert_eq!(stats_after_frame1.uniform_slab_count, 1);
+        assert_eq!(stats_after_frame1.transient_target_rebuilds, 1);
+        assert_eq!(stats_after_frame1.wet_buffer_slot_count, 1);
+        assert!(stats_after_frame1.bind_group_creations >= 3);
+
+        // Verify red stroke at y=18 and blue stroke at y=46 both rendered cleanly
+        // with distinct dynamic uniform offsets inside the same slab!
+        let red_idx = ((18 * width + 32) * 4) as usize;
+        let blue_idx = ((46 * width + 32) * 4) as usize;
+        assert!(frame1_px[red_idx] > 240 && frame1_px[red_idx + 2] < 10);
+        assert!(frame1_px[blue_idx + 2] > 240 && frame1_px[blue_idx] < 10);
+
+        // Steady-state frames with changing transforms: ZERO new slabs, bind groups,
+        // wet buffer reallocations, or transient target rebuilds!
+        for step in 1..=5 {
+            render_scene(&mut renderer, step as f32 * 0.5);
+        }
+        let stats_after_steady = renderer.stats();
+        assert_eq!(
+            stats_after_steady.uniform_slab_count,
+            stats_after_frame1.uniform_slab_count
+        );
+        assert_eq!(
+            stats_after_steady.bind_group_creations,
+            stats_after_frame1.bind_group_creations
+        );
+        assert_eq!(
+            stats_after_steady.wet_buffer_reallocations,
+            stats_after_frame1.wet_buffer_reallocations
+        );
+        assert_eq!(
+            stats_after_steady.transient_target_rebuilds,
+            stats_after_frame1.transient_target_rebuilds
+        );
+
+        // Resizing target rebuilds transient targets exactly once.
+        let big_target = ctx.create_render_target(96, 96, TextureFormat::Rgba8UnormSrgb);
+        renderer
+            .render_to_texture(&big_target, Color::transparent(), |r, pass| {
+                r.draw_stroke(
+                    &stroke_red,
+                    AffineTransform::IDENTITY,
+                    canvas_to_ndc_transform(96.0, 96.0),
+                    pass,
+                    Duration::ZERO,
+                )
+            })
+            .unwrap();
+        assert_eq!(renderer.stats().transient_target_rebuilds, 2);
     }
 }

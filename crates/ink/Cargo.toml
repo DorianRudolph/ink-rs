@@ -7,3 +7,4 @@ repository.workspace = true
 description = "Safe Rust port of Google Ink geometry, brushes, strokes, geometric eraser, shader uniforms, and storage."
 
 [dependencies]
+lyon_tessellation.workspace = true

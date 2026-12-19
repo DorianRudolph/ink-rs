@@ -1039,6 +1039,477 @@ void GenerateRenderingHelpers(const fs::path& out_dir) {
   w.SaveTo(out_dir / "rendering_helpers.bin");
 }
 
+struct StressRng {
+  uint64_t state;
+  explicit StressRng(uint64_t seed) : state(seed) {}
+  uint64_t NextU64() {
+    uint64_t x = state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    state = x;
+    return x;
+  }
+  float NextF32(float lo, float hi) {
+    float u = static_cast<float>((NextU64() >> 40) & 0xFFFFFFu) /
+              static_cast<float>(1u << 24);
+    return lo + (hi - lo) * u;
+  }
+  int NextInt(int lo, int hi_inclusive) {
+    return lo + static_cast<int>(NextU64() %
+                                 static_cast<uint64_t>(hi_inclusive - lo + 1));
+  }
+};
+
+BrushFamily MakeStressBehaviorFamily(uint32_t noise_seed) {
+  BrushBehavior damp_size{
+      .nodes = {
+          BrushBehavior::SourceNode{
+              .source = BrushBehavior::Source::kNormalizedPressure,
+              .source_out_of_range_behavior = BrushBehavior::OutOfRange::kClamp,
+              .source_value_range = {0.0f, 1.0f},
+          },
+          BrushBehavior::DampingNode{
+              .damp_over = BrushBehavior::ProgressDomain::kTimeInSeconds,
+              .strength = 0.025f,
+          },
+          BrushBehavior::TargetNode{
+              .target = BrushBehavior::Target::kSizeMultiplier,
+              .target_modifier_range = {0.5f, 1.6f},
+          },
+      },
+  };
+  BrushBehavior polar_wobble{
+      .nodes = {
+          BrushBehavior::SourceNode{
+              .source = BrushBehavior::Source::
+                  kDistanceTraveledInMultiplesOfBrushSize,
+              .source_out_of_range_behavior =
+                  BrushBehavior::OutOfRange::kRepeat,
+              .source_value_range = {0.0f, 3.0f},
+          },
+          BrushBehavior::IntegralNode{
+              .integrate_over = BrushBehavior::ProgressDomain::kTimeInSeconds,
+              .integral_out_of_range_behavior =
+                  BrushBehavior::OutOfRange::kMirror,
+              .integral_value_range = {0.0f, 1.0f},
+          },
+          BrushBehavior::NoiseNode{
+              .seed = noise_seed,
+              .vary_over = BrushBehavior::ProgressDomain::
+                  kDistanceInMultiplesOfBrushSize,
+              .base_period = 1.25f,
+          },
+          BrushBehavior::PolarTargetNode{
+              .target = BrushBehavior::PolarTarget::
+                  kPositionOffsetRelativeInRadiansAndMultiplesOfBrushSize,
+              .angle_range = {-0.6f, 0.6f},
+              .magnitude_range = {0.0f, 0.25f},
+          },
+      },
+  };
+  BrushCoat coat{
+      .tip =
+          BrushTip{
+              .scale = {1.0f, 0.6f},
+              .corner_rounding = 0.4f,
+              .slant = Angle::Radians(0.15f),
+              .pinch = 0.2f,
+              .behaviors = {damp_size, polar_wobble},
+          },
+      .paint_preferences = {BrushPaint{}},
+  };
+  auto fam = BrushFamily::Create(
+      {coat}, BrushFamily::SlidingWindowModel{},
+      {.client_brush_family_id = "stress-behavior-family"});
+  ABSL_CHECK_OK(fam);
+  return *fam;
+}
+
+StrokeInputBatch MakeMessyStressInputs(StressRng& rng, int archetype,
+                                       uint32_t noise_seed) {
+  std::vector<StrokeInput> pts;
+  int n = rng.NextInt(18, 46);
+  float t = 0.0f;
+  float x = rng.NextF32(36.0f, 220.0f);
+  float y = rng.NextF32(36.0f, 220.0f);
+
+  for (int i = 0; i < n; ++i) {
+    float frac = static_cast<float>(i) / static_cast<float>(std::max(n - 1, 1));
+    switch (archetype % 6) {
+      case 0: {  // Sharp zigzag / hairpin reversals
+        x = 28.0f + 200.0f * frac + ((i % 4 == 2) ? -18.0f : 0.0f);
+        y = 128.0f + ((i % 2 == 0) ? 1.0f : -1.0f) * rng.NextF32(25.0f, 80.0f);
+        break;
+      }
+      case 1: {  // Tight self-crossing spiral
+        float theta = frac * 4.5f * 3.14159265f;
+        float rad = 12.0f + 85.0f * frac;
+        x = 128.0f + rad * std::cos(theta);
+        y = 128.0f + rad * std::sin(theta);
+        break;
+      }
+      case 2: {  // Figure-8 / Lissajous with jitter
+        float theta = frac * 2.5f * 3.14159265f;
+        x = 128.0f + 82.0f * std::sin(theta) + rng.NextF32(-3.0f, 3.0f);
+        y = 128.0f + 68.0f * std::sin(2.0f * theta) + rng.NextF32(-3.0f, 3.0f);
+        break;
+      }
+      case 3: {  // 180-degree double-back fold
+        float u = (frac < 0.5f) ? (frac * 2.0f) : ((1.0f - frac) * 2.0f);
+        x = 30.0f + 196.0f * u;
+        y = 120.0f + (frac < 0.5f ? 0.0f : 3.5f) + 22.0f * std::sin(u * 4.0f);
+        break;
+      }
+      case 4: {  // Jittery random walk with occasional stall/duplicate points
+        if (i > 0 && (i % 7 == 0)) {
+          // Intentional stall (same position, advancing time)
+        } else {
+          x = std::clamp(x + rng.NextF32(-32.0f, 32.0f), 26.0f, 230.0f);
+          y = std::clamp(y + rng.NextF32(-32.0f, 32.0f), 26.0f, 230.0f);
+        }
+        break;
+      }
+      default: {  // Star / pentagram self-intersections
+        float theta = frac * 5.0f * 2.0f * 3.14159265f / 2.5f;
+        float rad = (i % 2 == 0) ? 88.0f : 32.0f;
+        x = 128.0f + rad * std::cos(theta);
+        y = 128.0f + rad * std::sin(theta);
+        break;
+      }
+    }
+    if (i > 0) {
+      t += rng.NextF32(0.008f, 0.032f);
+    }
+    pts.push_back(StrokeInput{
+        .tool_type = StrokeInput::ToolType::kStylus,
+        .position = {x, y},
+        .elapsed_time = Duration32::Seconds(t),
+        .stroke_unit_length = PhysicalDistance::Centimeters(0.05f),
+        .pressure = rng.NextF32(0.15f, 0.98f),
+        .tilt = Angle::Radians(rng.NextF32(0.05f, 0.9f)),
+        .orientation = Angle::Radians(rng.NextF32(0.0f, 6.2f)),
+    });
+  }
+  auto batch = StrokeInputBatch::Create(pts);
+  ABSL_CHECK_OK(batch);
+  batch->SetNoiseSeed(noise_seed);
+  return *batch;
+}
+
+Brush MakeStressBrush(StressRng& rng, int idx) {
+  BrushFamily fam;
+  float alpha = 1.0f;
+  switch (idx % 8) {
+    case 0:
+      fam = ink::stock_brushes::Marker();
+      break;
+    case 1:
+      fam = ink::stock_brushes::PressurePen();
+      break;
+    case 2:
+      fam = ink::stock_brushes::Highlighter(
+          BrushPaint::SelfOverlap::kDiscard);
+      alpha = 0.45f;
+      break;
+    case 3:
+      fam = ink::stock_brushes::Highlighter(
+          BrushPaint::SelfOverlap::kAccumulate);
+      alpha = 0.45f;
+      break;
+    case 4:
+      fam = ink::stock_brushes::DashedLine();
+      break;
+    case 5:
+      fam = ink::stock_brushes::EmojiHighlighter("star", true);
+      alpha = 0.65f;
+      break;
+    case 6:
+      fam = MakeCustomNoiseColorTextureFamily();
+      break;
+    default:
+      fam = MakeStressBehaviorFamily(static_cast<uint32_t>(100 + idx * 17));
+      break;
+  }
+  Color col = Color::FromFloat(
+      rng.NextF32(0.1f, 0.95f), rng.NextF32(0.1f, 0.95f),
+      rng.NextF32(0.1f, 0.95f), alpha, Color::Format::kGammaEncoded);
+  float size = rng.NextF32(7.0f, 24.0f);
+  float eps = rng.NextF32(0.08f, 0.22f);
+  auto b = Brush::Create(fam, col, size, eps);
+  ABSL_CHECK_OK(b);
+  return *b;
+}
+
+void WriteTransform(BinWriter& w, const AffineTransform& t) {
+  w.WriteF32(t.M00());
+  w.WriteF32(t.M10());
+  w.WriteF32(t.M20());
+  w.WriteF32(t.M01());
+  w.WriteF32(t.M11());
+  w.WriteF32(t.M21());
+}
+
+void GenerateStress(const fs::path& out_dir) {
+  BinWriter w;
+  StressRng rng(0x5EEDC0DE12345678ULL);
+  constexpr float kCanvasSize = 256.0f;
+
+  // Part 1: 16 randomized messy strokes across all brush families & archetypes
+  constexpr uint32_t kNumStrokes = 16;
+  w.WriteU32(kNumStrokes);
+  for (uint32_t i = 0; i < kNumStrokes; ++i) {
+    std::string name = "stress_stroke_" + std::to_string(i);
+    Brush brush = MakeStressBrush(rng, static_cast<int>(i));
+    StrokeInputBatch inputs =
+        MakeMessyStressInputs(rng, static_cast<int>(i), 1000u + i * 37u);
+
+    w.WriteString(name);
+    ink::proto::Brush bp;
+    ink::EncodeBrush(brush, bp);
+    w.WriteString(bp.SerializeAsString());
+    ink::proto::CodedStrokeInputBatch ip;
+    ink::EncodeStrokeInputBatch(inputs, ip);
+    w.WriteString(ip.SerializeAsString());
+
+    auto dec_brush = ink::DecodeBrush(bp, ink::Version::kDevelopment());
+    auto dec_inputs = ink::DecodeStrokeInputBatch(ip);
+    ABSL_CHECK_OK(dec_brush);
+    ABSL_CHECK_OK(dec_inputs);
+
+    Stroke stroke(*dec_brush, *dec_inputs);
+    WritePartitionedMeshData(w, stroke.GetShape(), *dec_brush, *dec_inputs,
+                             kCanvasSize, absl::ZeroDuration());
+  }
+
+  // Part 2: 10 randomized multi-cut geometric eraser + split + chained-subtract cases
+  constexpr uint32_t kNumEraser = 10;
+  w.WriteU32(kNumEraser);
+  for (uint32_t i = 0; i < kNumEraser; ++i) {
+    std::string name = "stress_eraser_" + std::to_string(i);
+    // Use marker, pressure pen, dashed line, or emoji highlighter (multi-coat!)
+    int brush_pick = (i % 4 == 0) ? 0 : (i % 4 == 1) ? 1 : (i % 4 == 2) ? 4 : 5;
+    Brush brush = MakeStressBrush(rng, brush_pick);
+    StrokeInputBatch inputs =
+        MakeMessyStressInputs(rng, static_cast<int>(i + 1), 5000u + i * 53u);
+
+    w.WriteString(name);
+    ink::proto::Brush bp;
+    ink::EncodeBrush(brush, bp);
+    w.WriteString(bp.SerializeAsString());
+    ink::proto::CodedStrokeInputBatch ip;
+    ink::EncodeStrokeInputBatch(inputs, ip);
+    w.WriteString(ip.SerializeAsString());
+
+    auto dec_brush = ink::DecodeBrush(bp, ink::Version::kDevelopment());
+    auto dec_inputs = ink::DecodeStrokeInputBatch(ip);
+    ABSL_CHECK_OK(dec_brush);
+    ABSL_CHECK_OK(dec_inputs);
+
+    Stroke stroke(*dec_brush, *dec_inputs);
+
+    AffineTransform stroke_transform =
+        (i % 3 == 0)
+            ? AffineTransform::Identity()
+            : AffineTransform::Translate({rng.NextF32(-10.0f, 10.0f),
+                                          rng.NextF32(-10.0f, 10.0f)}) *
+                  AffineTransform::Rotate(
+                      Angle::Degrees(rng.NextF32(-40.0f, 40.0f))) *
+                  AffineTransform::Scale(rng.NextF32(0.8f, 1.25f),
+                                         rng.NextF32(0.8f, 1.25f));
+    float split_tol = rng.NextF32(0.05f, 3.0f);
+    WriteTransform(w, stroke_transform);
+    w.WriteF32(split_tol);
+
+    uint32_t num_cuts = static_cast<uint32_t>(rng.NextInt(1, 3));
+    w.WriteU32(num_cuts);
+    Stroke cur = stroke;
+    for (uint32_t c = 0; c < num_cuts; ++c) {
+      PartitionedMesh mask;
+      AffineTransform mask_tr;
+      if ((i + c) % 2 == 0) {
+        // Rotated / scaled rectangle mask
+        float hw = rng.NextF32(8.0f, 24.0f);
+        float hh = rng.NextF32(18.0f, 70.0f);
+        mask = MakeRectMask(-hw, -hh, hw, hh);
+        mask_tr =
+            AffineTransform::Translate(
+                {rng.NextF32(70.0f, 186.0f), rng.NextF32(70.0f, 186.0f)}) *
+            AffineTransform::Rotate(
+                Angle::Degrees(rng.NextF32(-75.0f, 75.0f)));
+      } else {
+        // Curved eraser-stroke mask
+        auto eb_or = Brush::Create(ink::stock_brushes::Marker(),
+                                   Color::Black(), rng.NextF32(14.0f, 26.0f),
+                                   0.15f);
+        ABSL_CHECK_OK(eb_or);
+        auto ei_or = StrokeInputBatch::Create({
+            {.tool_type = StrokeInput::ToolType::kStylus,
+             .position = {rng.NextF32(30.0f, 90.0f),
+                          rng.NextF32(40.0f, 216.0f)},
+             .elapsed_time = Duration32::Zero()},
+            {.tool_type = StrokeInput::ToolType::kStylus,
+             .position = {rng.NextF32(100.0f, 156.0f),
+                          rng.NextF32(40.0f, 216.0f)},
+             .elapsed_time = Duration32::Seconds(0.05f)},
+            {.tool_type = StrokeInput::ToolType::kStylus,
+             .position = {rng.NextF32(166.0f, 226.0f),
+                          rng.NextF32(40.0f, 216.0f)},
+             .elapsed_time = Duration32::Seconds(0.10f)},
+        });
+        ABSL_CHECK_OK(ei_or);
+        Stroke eraser_stroke(*eb_or, *ei_or);
+        mask = eraser_stroke.GetShape();
+        mask_tr = AffineTransform::Identity();
+      }
+      ink::proto::CodedModeledShape mask_proto;
+      ink::EncodePartitionedMesh(mask, mask_proto);
+      w.WriteString(mask_proto.SerializeAsString());
+      WriteTransform(w, mask_tr);
+
+      // Re-decode mask proto so C++ and Rust subtract the exact same mask!
+      auto dec_mask = ink::DecodePartitionedMesh(mask_proto);
+      ABSL_CHECK_OK(dec_mask);
+      cur = cur.Subtract(*dec_mask, mask_tr, stroke_transform);
+    }
+
+    WritePartitionedMeshData(w, cur.GetShape(), *dec_brush, *dec_inputs,
+                             kCanvasSize, absl::ZeroDuration());
+
+    std::vector<Stroke> pieces = cur.Split(stroke_transform, split_tol);
+    w.WriteU32(static_cast<uint32_t>(pieces.size()));
+    for (const Stroke& p : pieces) {
+      WritePartitionedMeshData(w, p.GetShape(), *dec_brush, *dec_inputs,
+                               kCanvasSize, absl::ZeroDuration());
+    }
+
+    // Chained subtract on the first non-empty split piece (if any)
+    bool do_chain = (i % 2 == 0) && !pieces.empty();
+    w.WriteU8(do_chain ? 1 : 0);
+    if (do_chain) {
+      // Pick deterministic piece with smallest (x_min, y_min) so Rust picks the
+      // exact same piece regardless of component ordering!
+      size_t best_idx = 0;
+      for (size_t k = 1; k < pieces.size(); ++k) {
+        auto rb = pieces[best_idx].GetShape().Bounds().AsRect();
+        auto rk = pieces[k].GetShape().Bounds().AsRect();
+        if (rk.has_value() &&
+            (!rb.has_value() || rk->XMin() < rb->XMin() ||
+             (rk->XMin() == rb->XMin() && rk->YMin() < rb->YMin()))) {
+          best_idx = k;
+        }
+      }
+      auto rb = pieces[best_idx].GetShape().Bounds().AsRect();
+      Point center = rb.has_value() ? rb->Center() : Point{128.0f, 128.0f};
+      PartitionedMesh chain_mask =
+          MakeRectMask(center.x - 10.0f, center.y - 10.0f, center.x + 10.0f,
+                       center.y + 10.0f);
+      ink::proto::CodedModeledShape cm_proto;
+      ink::EncodePartitionedMesh(chain_mask, cm_proto);
+      w.WriteString(cm_proto.SerializeAsString());
+      auto dec_cm = ink::DecodePartitionedMesh(cm_proto);
+      ABSL_CHECK_OK(dec_cm);
+      Stroke chained = pieces[best_idx].Subtract(
+          *dec_cm, AffineTransform::Identity(), AffineTransform::Identity());
+      WritePartitionedMeshData(w, chained.GetShape(), *dec_brush, *dec_inputs,
+                               kCanvasSize, absl::ZeroDuration());
+    }
+  }
+
+  // Part 3: 6 randomized incremental InProgressStroke cases with volatile
+  // predictions jumping wildly each frame
+  constexpr uint32_t kNumIncremental = 6;
+  w.WriteU32(kNumIncremental);
+  for (uint32_t i = 0; i < kNumIncremental; ++i) {
+    std::string name = "stress_inc_" + std::to_string(i);
+    Brush brush = MakeStressBrush(rng, static_cast<int>(i));
+    StrokeInputBatch full_real =
+        MakeMessyStressInputs(rng, static_cast<int>(i + 2), 9000u + i * 29u);
+
+    w.WriteString(name);
+    ink::proto::Brush bp;
+    ink::EncodeBrush(brush, bp);
+    w.WriteString(bp.SerializeAsString());
+    auto dec_brush = ink::DecodeBrush(bp, ink::Version::kDevelopment());
+    ABSL_CHECK_OK(dec_brush);
+
+    // Split full_real into chunks of 3..5 real inputs + 2 volatile predicted
+    // inputs per step!
+    std::vector<std::pair<StrokeInputBatch, StrokeInputBatch>> chunks;
+    int pos = 0;
+    while (pos < full_real.Size()) {
+      int step = std::min(rng.NextInt(3, 5), full_real.Size() - pos);
+      std::vector<StrokeInput> real_vec;
+      for (int k = 0; k < step; ++k) {
+        real_vec.push_back(full_real.Get(pos + k));
+      }
+      auto rb = StrokeInputBatch::Create(real_vec);
+      ABSL_CHECK_OK(rb);
+
+      std::vector<StrokeInput> pred_vec;
+      if (pos + step < full_real.Size()) {
+        StrokeInput last_r = real_vec.back();
+        for (int p = 1; p <= 2; ++p) {
+          pred_vec.push_back(StrokeInput{
+              .tool_type = last_r.tool_type,
+              .position =
+                  {std::clamp(last_r.position.x + rng.NextF32(-25.0f, 25.0f),
+                              20.0f, 236.0f),
+                   std::clamp(last_r.position.y + rng.NextF32(-25.0f, 25.0f),
+                              20.0f, 236.0f)},
+              .elapsed_time =
+                  last_r.elapsed_time + Duration32::Seconds(0.01f * p),
+              .stroke_unit_length = last_r.stroke_unit_length,
+              .pressure = rng.NextF32(0.2f, 0.9f),
+              .tilt = last_r.tilt,
+              .orientation = last_r.orientation,
+          });
+        }
+      }
+      auto pb = StrokeInputBatch::Create(pred_vec);
+      ABSL_CHECK_OK(pb);
+      chunks.emplace_back(std::move(*rb), std::move(*pb));
+      pos += step;
+    }
+
+    w.WriteU32(static_cast<uint32_t>(chunks.size()));
+    InProgressStroke ips;
+    ips.Start(*dec_brush);
+    size_t mid_step = chunks.size() / 2;
+    Duration32 cur_time = Duration32::Zero();
+
+    for (size_t s = 0; s < chunks.size(); ++s) {
+      ink::proto::CodedStrokeInputBatch rp, pp;
+      ink::EncodeStrokeInputBatch(chunks[s].first, rp);
+      ink::EncodeStrokeInputBatch(chunks[s].second, pp);
+      w.WriteString(rp.SerializeAsString());
+      w.WriteString(pp.SerializeAsString());
+
+      auto r_dec = ink::DecodeStrokeInputBatch(rp);
+      auto p_dec = ink::DecodeStrokeInputBatch(pp);
+      ABSL_CHECK_OK(r_dec);
+      ABSL_CHECK_OK(p_dec);
+
+      ABSL_CHECK_OK(ips.EnqueueInputs(*r_dec, *p_dec));
+      if (!r_dec->IsEmpty()) {
+        cur_time = std::max(cur_time, r_dec->Last().elapsed_time);
+      }
+      ABSL_CHECK_OK(ips.UpdateShape(cur_time));
+      if (s == mid_step) {
+        WriteWetInProgressData(w, ips, kCanvasSize, absl::ZeroDuration());
+      }
+    }
+    ips.FinishInputs();
+    ABSL_CHECK_OK(ips.UpdateShape(Duration32::Infinite()));
+    Stroke final_stroke = ips.CopyToStroke();
+    WritePartitionedMeshData(w, final_stroke.GetShape(), *dec_brush,
+                             ips.GetInputs(), kCanvasSize,
+                             absl::ZeroDuration());
+  }
+
+  w.SaveTo(out_dir / "stress.bin");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1055,6 +1526,7 @@ int main(int argc, char** argv) {
   GenerateStrokes(testdata_dir, out_dir);
   GenerateEraser(testdata_dir, out_dir);
   GenerateRenderingHelpers(out_dir);
+  GenerateStress(out_dir);
   std::cout << "Done!" << std::endl;
   return 0;
 }

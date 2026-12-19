@@ -399,6 +399,10 @@ fn compare_rgba8(cpp_pixels: &[u8], rust_pixels: &[u8]) -> ImageDiffStats {
 }
 
 fn assert_images_match(label: &str, cpp: &[u8], rust: &[u8], expect_non_empty: bool) {
+    assert_images_match_min_px(label, cpp, rust, if expect_non_empty { 50 } else { 0 });
+}
+
+fn assert_images_match_min_px(label: &str, cpp: &[u8], rust: &[u8], min_pixels: usize) {
     let stats = compare_rgba8(cpp, rust);
     eprintln!(
         "  [{label}] cpp_px={} rust_px={} max_diff={} diff_gt2={} mae={:.5}",
@@ -408,15 +412,15 @@ fn assert_images_match(label: &str, cpp: &[u8], rust: &[u8], expect_non_empty: b
         stats.diff_gt2_pixels,
         stats.mean_abs_error
     );
-    if expect_non_empty {
+    if min_pixels > 0 {
         assert!(
-            stats.non_empty_cpp_pixels > 50,
-            "{label}: expected visible C++ stroke pixels, got {}",
+            stats.non_empty_cpp_pixels >= min_pixels,
+            "{label}: expected >= {min_pixels} visible C++ stroke pixels, got {}",
             stats.non_empty_cpp_pixels
         );
         assert!(
-            stats.non_empty_rust_pixels > 50,
-            "{label}: expected visible Rust stroke pixels, got {}",
+            stats.non_empty_rust_pixels >= min_pixels,
+            "{label}: expected >= {min_pixels} visible Rust stroke pixels, got {}",
             stats.non_empty_rust_pixels
         );
     } else {
@@ -901,4 +905,281 @@ fn headless_gpu_msaa_and_srgb_shader_encoding_parity() {
         msaa_stats.mean_abs_error < 1.5,
         "4x MSAA vs shader AA diverged unexpectedly: {msaa_stats:?}"
     );
+}
+
+
+fn read_transform(r: &mut BinReader<'_>) -> AffineTransform {
+    AffineTransform::new(
+        r.read_f32(),
+        r.read_f32(),
+        r.read_f32(),
+        r.read_f32(),
+        r.read_f32(),
+        r.read_f32(),
+    )
+}
+
+#[test]
+fn headless_gpu_diff_randomized_stress_suite() {
+    let ctx = HeadlessGpuContext::new().expect("headless GPU context");
+    let store = make_texture_store(&ctx);
+    let mut renderer = RuneStrokeRenderer::new(
+        ctx.device.clone(),
+        ctx.queue.clone(),
+        Some(store),
+        RuneStrokeRendererOptions::default(),
+    )
+    .expect("RuneStrokeRenderer");
+
+    let target = ctx.create_render_target(WIDTH, HEIGHT, TextureFormat::Rgba8UnormSrgb);
+    let canvas_to_ndc = canvas_to_ndc_transform(WIDTH as f32, HEIGHT as f32);
+
+    let raw = std::fs::read(golden_path("stress.bin")).unwrap();
+    let mut r = BinReader::new(&raw);
+
+    // Part 1: 16 randomized messy strokes rendered C++ vs Rust on Metal
+    let num_strokes = r.read_u32();
+    for _ in 0..num_strokes {
+        let name = r.read_string();
+        let brush = decode_brush_from_bytes(r.read_bytes(), Version::DEVELOPMENT).unwrap();
+        let inputs = decode_stroke_input_batch_from_bytes(r.read_bytes()).unwrap();
+        let golden = read_golden_shape(&mut r);
+
+        let stroke = Stroke::new(brush.clone(), inputs.clone());
+
+        renderer
+            .render_to_texture(&target, Color::transparent(), |ren, pass| {
+                draw_golden_shape(ren, pass, &golden, &brush, &inputs);
+                Ok(())
+            })
+            .unwrap();
+        let cpp_px = ctx.readback_rgba8(&target, WIDTH, HEIGHT).unwrap();
+
+        renderer
+            .render_to_texture(&target, Color::transparent(), |ren, pass| {
+                ren.draw_stroke(
+                    &stroke,
+                    AffineTransform::IDENTITY,
+                    canvas_to_ndc,
+                    pass,
+                    Duration::ZERO,
+                )
+            })
+            .unwrap();
+        let rust_px = ctx.readback_rgba8(&target, WIDTH, HEIGHT).unwrap();
+        assert_images_match(&name, &cpp_px, &rust_px, true);
+    }
+
+    // Part 2: 10 randomized multi-cut geometric eraser + split + chained subtract renders
+    let num_eraser = r.read_u32();
+    for _ in 0..num_eraser {
+        let name = r.read_string();
+        let brush = decode_brush_from_bytes(r.read_bytes(), Version::DEVELOPMENT).unwrap();
+        let inputs = decode_stroke_input_batch_from_bytes(r.read_bytes()).unwrap();
+        let stroke_transform = read_transform(&mut r);
+        let split_tol = r.read_f32();
+        let num_cuts = r.read_u32();
+
+        let mut cur = Stroke::new(brush.clone(), inputs.clone());
+        for _ in 0..num_cuts {
+            let mask = ink::storage::decode_partitioned_mesh_from_bytes(r.read_bytes(), false)
+                .unwrap();
+            let mask_tr = read_transform(&mut r);
+            cur = cur.subtract(&mask, mask_tr, stroke_transform);
+        }
+
+        let golden_sub = read_golden_shape(&mut r);
+        let expect_non_empty = !cur.shape().bounds().is_empty();
+
+        renderer
+            .render_to_texture(&target, Color::transparent(), |ren, pass| {
+                draw_golden_shape(ren, pass, &golden_sub, &brush, &inputs);
+                Ok(())
+            })
+            .unwrap();
+        let cpp_sub = ctx.readback_rgba8(&target, WIDTH, HEIGHT).unwrap();
+
+        renderer
+            .render_to_texture(&target, Color::transparent(), |ren, pass| {
+                ren.draw_stroke(
+                    &cur,
+                    AffineTransform::IDENTITY,
+                    canvas_to_ndc,
+                    pass,
+                    Duration::ZERO,
+                )
+            })
+            .unwrap();
+        let rust_sub = ctx.readback_rgba8(&target, WIDTH, HEIGHT).unwrap();
+        assert_images_match(&format!("{name}_sub"), &cpp_sub, &rust_sub, expect_non_empty);
+
+        let piece_count = r.read_u32() as usize;
+        let mut golden_pieces = Vec::with_capacity(piece_count);
+        for _ in 0..piece_count {
+            golden_pieces.push(read_golden_shape(&mut r));
+        }
+        let pieces = cur.split(stroke_transform, split_tol);
+        assert_eq!(pieces.len(), golden_pieces.len());
+
+        renderer
+            .render_to_texture(&target, Color::transparent(), |ren, pass| {
+                for gp in &golden_pieces {
+                    draw_golden_shape(ren, pass, gp, &brush, &inputs);
+                }
+                Ok(())
+            })
+            .unwrap();
+        let cpp_split = ctx.readback_rgba8(&target, WIDTH, HEIGHT).unwrap();
+
+        renderer
+            .render_to_texture(&target, Color::transparent(), |ren, pass| {
+                for rp in &pieces {
+                    ren.draw_stroke(
+                        rp,
+                        AffineTransform::IDENTITY,
+                        canvas_to_ndc,
+                        pass,
+                        Duration::ZERO,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let rust_split = ctx.readback_rgba8(&target, WIDTH, HEIGHT).unwrap();
+        assert_images_match(
+            &format!("{name}_split"),
+            &cpp_split,
+            &rust_split,
+            expect_non_empty,
+        );
+
+        let has_chain = r.read_u8() != 0;
+        if has_chain {
+            let chain_mask =
+                ink::storage::decode_partitioned_mesh_from_bytes(r.read_bytes(), false).unwrap();
+            let golden_chain = read_golden_shape(&mut r);
+            let mut rust_sorted: Vec<&Stroke> = pieces.iter().collect();
+            rust_sorted.sort_by(|a, b| {
+                let ra = a.shape().bounds().as_rect().unwrap();
+                let rb = b.shape().bounds().as_rect().unwrap();
+                ra.x_min()
+                    .total_cmp(&rb.x_min())
+                    .then_with(|| ra.y_min().total_cmp(&rb.y_min()))
+            });
+            let chained = rust_sorted[0].subtract(
+                &chain_mask,
+                AffineTransform::IDENTITY,
+                AffineTransform::IDENTITY,
+            );
+            let chain_non_empty = !chained.shape().bounds().is_empty();
+
+            renderer
+                .render_to_texture(&target, Color::transparent(), |ren, pass| {
+                    draw_golden_shape(ren, pass, &golden_chain, &brush, &inputs);
+                    Ok(())
+                })
+                .unwrap();
+            let cpp_chain = ctx.readback_rgba8(&target, WIDTH, HEIGHT).unwrap();
+
+            renderer
+                .render_to_texture(&target, Color::transparent(), |ren, pass| {
+                    ren.draw_stroke(
+                        &chained,
+                        AffineTransform::IDENTITY,
+                        canvas_to_ndc,
+                        pass,
+                        Duration::ZERO,
+                    )
+                })
+                .unwrap();
+            let rust_chain = ctx.readback_rgba8(&target, WIDTH, HEIGHT).unwrap();
+            assert_images_match_min_px(
+                &format!("{name}_chain"),
+                &cpp_chain,
+                &rust_chain,
+                if chain_non_empty { 1 } else { 0 },
+            );
+        }
+    }
+
+    // Part 3: 6 randomized incremental wet + dry InProgressStroke renders
+    let num_inc = r.read_u32();
+    for _ in 0..num_inc {
+        let name = r.read_string();
+        let brush = decode_brush_from_bytes(r.read_bytes(), Version::DEVELOPMENT).unwrap();
+        let chunk_count = r.read_u32() as usize;
+        let mid_step = chunk_count / 2;
+
+        let mut ips = InProgressStroke::new();
+        ips.start(&brush, 0, 0.0);
+        let mut cur_time = Duration32::ZERO;
+
+        for s in 0..chunk_count {
+            let real_b = decode_stroke_input_batch_from_bytes(r.read_bytes()).unwrap();
+            let pred_b = decode_stroke_input_batch_from_bytes(r.read_bytes()).unwrap();
+            ips.enqueue_inputs(&real_b, &pred_b).unwrap();
+            if !real_b.is_empty() {
+                cur_time = cur_time.max(real_b.last().elapsed_time);
+            }
+            ips.update_shape(cur_time).unwrap();
+
+            if s == mid_step {
+                let wet_golden = read_golden_wet(&mut r);
+                renderer
+                    .render_to_texture(&target, Color::transparent(), |ren, pass| {
+                        draw_golden_wet(ren, pass, &wet_golden, &brush, ips.inputs());
+                        Ok(())
+                    })
+                    .unwrap();
+                let cpp_wet = ctx.readback_rgba8(&target, WIDTH, HEIGHT).unwrap();
+
+                renderer
+                    .render_to_texture(&target, Color::transparent(), |ren, pass| {
+                        ren.draw_in_progress_stroke(
+                            &ips,
+                            AffineTransform::IDENTITY,
+                            canvas_to_ndc,
+                            pass,
+                            Duration::ZERO,
+                        )
+                    })
+                    .unwrap();
+                let rust_wet = ctx.readback_rgba8(&target, WIDTH, HEIGHT).unwrap();
+                assert_images_match(&format!("{name}_wet"), &cpp_wet, &rust_wet, true);
+            }
+        }
+        ips.finish_inputs();
+        ips.update_shape(Duration32::INFINITE).unwrap();
+        let final_stroke = ips.copy_to_stroke(RetainAttributes::All);
+        let golden_final = read_golden_shape(&mut r);
+
+        renderer
+            .render_to_texture(&target, Color::transparent(), |ren, pass| {
+                draw_golden_shape(ren, pass, &golden_final, &brush, ips.inputs());
+                Ok(())
+            })
+            .unwrap();
+        let cpp_final = ctx.readback_rgba8(&target, WIDTH, HEIGHT).unwrap();
+
+        renderer
+            .render_to_texture(&target, Color::transparent(), |ren, pass| {
+                ren.draw_stroke(
+                    &final_stroke,
+                    AffineTransform::IDENTITY,
+                    canvas_to_ndc,
+                    pass,
+                    Duration::ZERO,
+                )
+            })
+            .unwrap();
+        let rust_final = ctx.readback_rgba8(&target, WIDTH, HEIGHT).unwrap();
+        assert_images_match(&format!("{name}_final"), &cpp_final, &rust_final, true);
+    }
+
+    // Verify zero transient target rebuilds and single uniform slab reuse across
+    // the entire ~100-pass stress render campaign!
+    let stats = renderer.stats();
+    eprintln!("  [stress_renderer_stats] {stats:?}");
+    assert_eq!(stats.transient_target_rebuilds, 1);
+    assert_eq!(stats.uniform_slab_count, 1);
 }

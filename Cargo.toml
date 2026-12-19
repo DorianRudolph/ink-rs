@@ -1,0 +1,23 @@
+[workspace]
+members = [
+    "crates/ink",
+    "crates/ink-rune",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/DorianRudolph/ink-rs"
+
+[workspace.dependencies]
+ink = { path = "crates/ink", version = "0.1.0" }
+rune-gpu = { git = "https://github.com/DorianRudolph/rune.git", branch = "dev" }
+rune-wgsl-gpu = { git = "https://github.com/DorianRudolph/rune.git", branch = "dev" }
+
+[profile.dev]
+debug = "full"
+
+[profile.dev.package."*"]
+debug = "none"

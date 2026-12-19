@@ -1,0 +1,10 @@
+target
+/Cargo.lock
+/.cargo/config.toml
+/tools/golden-gen/build/
+.DS_Store
+*.rs.bk
+*.profraw
+*.profdata
+__pycache__/
+*.py[cod]

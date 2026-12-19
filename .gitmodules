@@ -1,0 +1,3 @@
+[submodule "upstream/ink"]
+	path = upstream/ink
+	url = https://github.com/google/ink.git

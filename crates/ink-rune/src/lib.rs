@@ -1,0 +1,233 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#![forbid(unsafe_code)]
+
+//! Google Ink WGSL stroke renderer adapted to `rune-gpu`.
+
+pub mod headless;
+pub mod renderer;
+pub mod texture_store;
+
+pub use headless::{HeadlessGpuContext, canvas_to_ndc_transform};
+pub use renderer::{RuneStrokeRenderer, RuneStrokeRendererOptions};
+pub use texture_store::{AlphaType, RuneTextureStore};
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use ink::brush::{
+        Brush, BrushCoat, BrushFamily, BrushPaint, SelfOverlap, TextureOrigin, TextureSizeUnit,
+        TilingTexture, TextureLayer, stock_brushes,
+    };
+    use ink::color::Color;
+    use ink::geometry::{AffineTransform, Point, Vec2};
+    use ink::strokes::{InProgressStroke, Stroke, StrokeInput, StrokeInputBatch, ToolType};
+    use ink::types::Duration32;
+    use rune_gpu::TextureFormat;
+
+    use super::*;
+
+    fn make_straight_inputs() -> StrokeInputBatch {
+        StrokeInputBatch::create(
+            &[
+                StrokeInput {
+                    tool_type: ToolType::Stylus,
+                    position: Point::new(16.0, 32.0),
+                    elapsed_time: Duration32::ZERO,
+                    ..StrokeInput::default()
+                },
+                StrokeInput {
+                    tool_type: ToolType::Stylus,
+                    position: Point::new(48.0, 32.0),
+                    elapsed_time: Duration32::seconds(0.1),
+                    ..StrokeInput::default()
+                },
+            ],
+            0,
+            0.0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn headless_render_marker_and_highlighter_and_textured_stroke() {
+        let ctx = HeadlessGpuContext::new().expect("headless GPU context");
+        let mut store = RuneTextureStore::new();
+        // 2x2 red/white checkerboard texture.
+        let checker = [
+            255u8, 255, 255, 255, 128, 128, 128, 255, 128, 128, 128, 255, 255, 255, 255, 255,
+        ];
+        store
+            .set_srgb_rgba8_texture(
+                "checker",
+                &ctx.device,
+                &ctx.queue,
+                2,
+                2,
+                &checker,
+                AlphaType::Straight,
+            )
+            .unwrap();
+
+        let mut renderer = RuneStrokeRenderer::new(
+            ctx.device.clone(),
+            ctx.queue.clone(),
+            Some(Arc::new(store)),
+            RuneStrokeRendererOptions::default(),
+        )
+        .expect("RuneStrokeRenderer creation (StrokeShader.wgsl -> MSL)");
+
+        let width = 64u32;
+        let height = 64u32;
+        let target = ctx.create_render_target(width, height, TextureFormat::Rgba8UnormSrgb);
+        let canvas_to_ndc = canvas_to_ndc_transform(width as f32, height as f32);
+
+        // 1. Finished marker stroke (shader AA)
+        let brush = Brush::create(
+            stock_brushes::marker(stock_brushes::MarkerVersion::default()),
+            Color::red(),
+            12.0,
+            0.1,
+        )
+        .unwrap();
+        let stroke = Stroke::new(brush.clone(), make_straight_inputs());
+        renderer
+            .render_to_texture(&target, Color::transparent(), |r, pass| {
+                r.draw_stroke(
+                    &stroke,
+                    AffineTransform::IDENTITY,
+                    canvas_to_ndc,
+                    pass,
+                    Duration::ZERO,
+                )
+            })
+            .unwrap();
+        let pixels = ctx.readback_rgba8(&target, width, height).unwrap();
+        assert_eq!(pixels.len(), (width * height * 4) as usize);
+
+        // Center pixel (32, 32) should be opaque red; corner (0, 0) transparent.
+        let center_idx = ((32 * width + 32) * 4) as usize;
+        assert!(
+            pixels[center_idx] >= 250
+                && pixels[center_idx + 1] <= 5
+                && pixels[center_idx + 2] <= 5
+                && pixels[center_idx + 3] >= 250,
+            "expected red at center, got {:?}",
+            &pixels[center_idx..center_idx + 4]
+        );
+        assert_eq!(&pixels[0..4], &[0, 0, 0, 0]);
+
+        // 2. Wet InProgressStroke rendering matches dry Stroke closely.
+        let mut ips = InProgressStroke::new();
+        ips.start(&brush, 0, 0.0);
+        ips.enqueue_inputs(&make_straight_inputs(), &StrokeInputBatch::new())
+            .unwrap();
+        ips.finish_inputs();
+        ips.update_shape(Duration32::seconds(0.1)).unwrap();
+
+        renderer
+            .render_to_texture(&target, Color::transparent(), |r, pass| {
+                r.draw_in_progress_stroke(
+                    &ips,
+                    AffineTransform::IDENTITY,
+                    canvas_to_ndc,
+                    pass,
+                    Duration::ZERO,
+                )
+            })
+            .unwrap();
+        let wet_pixels = ctx.readback_rgba8(&target, width, height).unwrap();
+        let mut max_diff = 0u8;
+        for (&a, &b) in pixels.iter().zip(wet_pixels.iter()) {
+            max_diff = max_diff.max(a.abs_diff(b));
+        }
+        assert!(
+            max_diff <= 4,
+            "wet InProgressStroke differed from dry Stroke by {max_diff}"
+        );
+
+        // 3. Highlighter (SelfOverlap::Discard + stencil clear + 2-pass shader AA).
+        let hl_brush = Brush::create(
+            stock_brushes::highlighter(
+                SelfOverlap::Discard,
+                stock_brushes::HighlighterVersion::default(),
+            ),
+            Color::yellow().with_alpha_float(0.5),
+            12.0,
+            0.1,
+        )
+        .unwrap();
+        let hl_stroke = Stroke::new(hl_brush, make_straight_inputs());
+        renderer
+            .render_to_texture(&target, Color::transparent(), |r, pass| {
+                r.draw_stroke(
+                    &hl_stroke,
+                    AffineTransform::IDENTITY,
+                    canvas_to_ndc,
+                    pass,
+                    Duration::ZERO,
+                )
+            })
+            .unwrap();
+        let hl_pixels = ctx.readback_rgba8(&target, width, height).unwrap();
+        assert!(
+            hl_pixels[center_idx + 3] > 100 && hl_pixels[center_idx + 3] < 160,
+            "expected ~50% alpha highlighter at center, got {:?}",
+            &hl_pixels[center_idx..center_idx + 4]
+        );
+
+        // 4. Textured tiling brush.
+        let tex_family = BrushFamily::create_with_coats(
+            vec![BrushCoat {
+                paint_preferences: vec![BrushPaint {
+                    texture_layers: vec![TextureLayer::Tiling(TilingTexture {
+                        client_texture_id: "checker".to_string(),
+                        origin: TextureOrigin::StrokeSpaceOrigin,
+                        size_unit: TextureSizeUnit::StrokeCoordinates,
+                        size: Vec2::new(8.0, 8.0),
+                        ..TilingTexture::default()
+                    })],
+                    self_overlap: SelfOverlap::Accumulate,
+                    ..BrushPaint::default()
+                }],
+                ..BrushCoat::default()
+            }],
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let tex_brush = Brush::create(tex_family, Color::white(), 12.0, 0.1).unwrap();
+        let tex_stroke = Stroke::new(tex_brush, make_straight_inputs());
+        renderer
+            .render_to_texture(&target, Color::transparent(), |r, pass| {
+                r.draw_stroke(
+                    &tex_stroke,
+                    AffineTransform::IDENTITY,
+                    canvas_to_ndc,
+                    pass,
+                    Duration::ZERO,
+                )
+            })
+            .unwrap();
+        let tex_pixels = ctx.readback_rgba8(&target, width, height).unwrap();
+        assert!(
+            tex_pixels[center_idx + 3] >= 250,
+            "expected opaque textured stroke at center, got {:?}",
+            &tex_pixels[center_idx..center_idx + 4]
+        );
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "ink-rune"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Google Ink WGSL stroke renderer adapted to rune-gpu."
+
+[dependencies]
+ink.workspace = true
+rune-gpu.workspace = true
+rune-wgsl-gpu.workspace = true

@@ -21,7 +21,9 @@ pub mod renderer;
 pub mod texture_store;
 
 pub use headless::{HeadlessGpuContext, canvas_to_ndc_transform};
-pub use renderer::{RuneRendererStats, RuneStrokeRenderer, RuneStrokeRendererOptions};
+pub use renderer::{
+    RuneRendererStats, RuneStrokeRenderer, RuneStrokeRendererOptions, StrokeBlendMode,
+};
 pub use texture_store::{AlphaType, RuneTextureStore};
 
 #[cfg(test)]
@@ -356,5 +358,185 @@ mod tests {
             })
             .unwrap();
         assert_eq!(renderer.stats().transient_target_rebuilds, 2);
+    }
+
+    #[test]
+    fn headless_multiply_blend_preserves_black_underlay() {
+        let ctx = HeadlessGpuContext::new().expect("headless GPU context");
+        let mut renderer = RuneStrokeRenderer::new(
+            ctx.device.clone(),
+            ctx.queue.clone(),
+            None,
+            RuneStrokeRendererOptions::default(),
+        )
+        .expect("RuneStrokeRenderer creation");
+
+        let width = 64u32;
+        let height = 64u32;
+        let target = ctx.create_render_target(width, height, TextureFormat::Rgba8UnormSrgb);
+        let canvas_to_ndc = canvas_to_ndc_transform(width as f32, height as f32);
+
+        // Horizontal black stroke across y = 32 (simulating dark PDF ink).
+        let black_brush = Brush::create(
+            stock_brushes::marker(stock_brushes::MarkerVersion::default()),
+            Color::black(),
+            10.0,
+            0.1,
+        )
+        .unwrap();
+        let black_stroke = Stroke::new(black_brush, make_straight_inputs());
+
+        // Vertical semi-transparent yellow highlighter crossing x = 32.
+        let hl_brush = Brush::create(
+            stock_brushes::highlighter(
+                SelfOverlap::Discard,
+                stock_brushes::HighlighterVersion::default(),
+            ),
+            Color::yellow().with_alpha_float(0.5),
+            16.0,
+            0.1,
+        )
+        .unwrap();
+        let hl_inputs = StrokeInputBatch::create(
+            &[
+                StrokeInput {
+                    tool_type: ToolType::Stylus,
+                    position: Point::new(32.0, 8.0),
+                    elapsed_time: Duration32::ZERO,
+                    ..StrokeInput::default()
+                },
+                StrokeInput {
+                    tool_type: ToolType::Stylus,
+                    position: Point::new(32.0, 56.0),
+                    elapsed_time: Duration32::seconds(0.1),
+                    ..StrokeInput::default()
+                },
+            ],
+            0,
+            0.0,
+        )
+        .unwrap();
+        let hl_stroke = Stroke::new(hl_brush, hl_inputs);
+
+        renderer
+            .render_to_texture(&target, Color::white(), |r, pass| {
+                r.draw_stroke(
+                    &black_stroke,
+                    AffineTransform::IDENTITY,
+                    canvas_to_ndc,
+                    pass,
+                    Duration::ZERO,
+                )?;
+                r.draw_stroke_with_blend(
+                    &hl_stroke,
+                    AffineTransform::IDENTITY,
+                    canvas_to_ndc,
+                    StrokeBlendMode::Multiply,
+                    pass,
+                    Duration::ZERO,
+                )
+            })
+            .unwrap();
+
+        let px = ctx.readback_rgba8(&target, width, height).unwrap();
+        let at = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * width + x) * 4) as usize;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        };
+
+        // White paper with highlighter only (32, 16): yellow-tinted.
+        let paper_hl = at(32, 16);
+        assert!(
+            paper_hl[0] > 235 && paper_hl[1] > 225 && paper_hl[2] < 200,
+            "expected yellow multiply highlight on white paper, got {paper_hl:?}"
+        );
+
+        // Intersection of black underlay + yellow multiply highlighter (32, 32): stays black!
+        let black_hl = at(32, 32);
+        assert!(
+            black_hl[0] < 10 && black_hl[1] < 10 && black_hl[2] < 10,
+            "expected black underlay preserved under multiply highlighter, got {black_hl:?}"
+        );
+    }
+
+    #[test]
+    fn headless_unpacked_stroke_renders_and_preserves_format_across_subtract() {
+        let ctx = HeadlessGpuContext::new().expect("headless GPU context");
+        let (width, height) = (64, 64);
+        let mut renderer = RuneStrokeRenderer::new(
+            ctx.device.clone(),
+            ctx.queue.clone(),
+            None,
+            RuneStrokeRendererOptions::default(),
+        )
+        .expect("renderer creation");
+        let target = ctx.create_render_target(width, height, TextureFormat::Rgba8UnormSrgb);
+        let canvas_to_ndc = canvas_to_ndc_transform(width as f32, height as f32);
+
+        let brush = Brush::create(
+            stock_brushes::marker(stock_brushes::MarkerVersion::default()),
+            Color::red(),
+            12.0,
+            0.05,
+        )
+        .unwrap();
+        let unpacked = Stroke::new_unpacked(brush.clone(), make_straight_inputs());
+        assert_eq!(
+            unpacked.shape().render_group_format(0).attributes()[0].attr_type,
+            ink::geometry::AttributeType::Float2Unpacked
+        );
+
+        // Subtracting a small mask preserves the unpacked format and splits cleanly.
+        let eraser_inputs = StrokeInputBatch::create(
+            &[
+                StrokeInput {
+                    tool_type: ToolType::Stylus,
+                    position: Point::new(32.0, 20.0),
+                    elapsed_time: Duration32::ZERO,
+                    ..Default::default()
+                },
+                StrokeInput {
+                    tool_type: ToolType::Stylus,
+                    position: Point::new(32.0, 44.0),
+                    elapsed_time: Duration32::millis(20.0),
+                    ..Default::default()
+                },
+            ],
+            0,
+            0.0,
+        )
+        .unwrap();
+        let mask = Stroke::new_unpacked(brush, eraser_inputs);
+        let cut = unpacked.subtract(
+            mask.shape(),
+            AffineTransform::IDENTITY,
+            AffineTransform::IDENTITY,
+        );
+        assert_eq!(
+            cut.shape().render_group_format(0).attributes()[0].attr_type,
+            ink::geometry::AttributeType::Float2Unpacked
+        );
+
+        renderer
+            .render_to_texture(&target, Color::white(), |r, pass| {
+                r.draw_stroke(
+                    &cut,
+                    AffineTransform::IDENTITY,
+                    canvas_to_ndc,
+                    pass,
+                    Duration::ZERO,
+                )
+            })
+            .unwrap();
+        let px = ctx.readback_rgba8(&target, width, height).unwrap();
+        let at = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * width + x) * 4) as usize;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        };
+        // Center cut (32, 32) is white background; left segment (14, 32) is red ink.
+        let center = at(32, 32);
+        let left = at(14, 32);
+        assert!(center[0] > 240 && center[1] > 240 && center[2] > 240);
+        assert!(left[0] > 230 && left[1] < 30 && left[2] < 30);
     }
 }

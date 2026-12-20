@@ -14,8 +14,8 @@ repository = "https://github.com/DorianRudolph/ink-rs"
 [workspace.dependencies]
 ink = { path = "crates/ink", version = "0.1.0" }
 lyon_tessellation = "1.0"
-rune-gpu = { git = "https://github.com/DorianRudolph/rune.git", branch = "dev" }
-rune-wgsl-gpu = { git = "https://github.com/DorianRudolph/rune.git", branch = "dev" }
+rune-gpu = { git = "https://github.com/DorianRudolph/rune.git", branch = "wb" }
+rune-wgsl-gpu = { git = "https://github.com/DorianRudolph/rune.git", branch = "wb" }
 
 [profile.dev]
 debug = "full"

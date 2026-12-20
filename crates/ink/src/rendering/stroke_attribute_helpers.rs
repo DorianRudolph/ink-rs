@@ -48,6 +48,11 @@ fn find_type_for_position_and_opacity_shift(
     position_type: MeshAttributeType,
     opacity_type: MeshAttributeType,
 ) -> Option<ShaderAttributeType> {
+    if position_type == MeshAttributeType::Float2Unpacked
+        && opacity_type == MeshAttributeType::Float1Unpacked
+    {
+        return Some(ShaderAttributeType::Float3);
+    }
     if position_type == MeshAttributeType::Float2PackedInOneFloat
         && opacity_type == MeshAttributeType::Float1Unpacked
     {

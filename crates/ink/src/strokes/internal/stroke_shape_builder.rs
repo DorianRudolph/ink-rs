@@ -41,8 +41,12 @@ impl Default for StrokeShapeBuilder {
 
 impl StrokeShapeBuilder {
     pub fn new() -> Self {
+        Self::with_format(StrokeVertex::full_mesh_format())
+    }
+
+    pub fn with_format(format: MeshFormat) -> Self {
         Self {
-            mesh: MutableMesh::new(StrokeVertex::full_mesh_format()),
+            mesh: MutableMesh::new(format),
             mesh_bounds: Envelope::empty(),
             tip_modeler: BrushTipModeler::default(),
             tip_extruder: BrushTipExtruder::new(),

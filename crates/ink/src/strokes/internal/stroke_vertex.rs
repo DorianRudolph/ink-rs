@@ -312,6 +312,32 @@ impl StrokeVertex {
         .expect("FullMeshFormat must be valid")
     }
 
+    /// Full-precision `f32` stroke vertex format (avoids 12-bit bounding-box quantization on
+    /// large infinite-canvas strokes viewed at high zoom).
+    pub fn unpacked_mesh_format() -> MeshFormat {
+        MeshFormat::create(
+            &[
+                (AttributeType::Float2Unpacked, AttributeId::Position),
+                (AttributeType::Float1Unpacked, AttributeId::OpacityShift),
+                (AttributeType::Float3Unpacked, AttributeId::ColorShiftHcl),
+                (AttributeType::Float2Unpacked, AttributeId::SideDerivative),
+                (AttributeType::Float1Unpacked, AttributeId::SideLabel),
+                (
+                    AttributeType::Float2Unpacked,
+                    AttributeId::ForwardDerivative,
+                ),
+                (AttributeType::Float1Unpacked, AttributeId::ForwardLabel),
+                (AttributeType::Float2Unpacked, AttributeId::SurfaceUv),
+                (
+                    AttributeType::Float1Unpacked,
+                    AttributeId::PaintAnimationOffset,
+                ),
+            ],
+            IndexFormat::Bit32Unpacked16BitPacked,
+        )
+        .expect("UnpackedMeshFormat must be valid")
+    }
+
     pub fn find_attribute_indices(format: &MeshFormat) -> FormatAttributeIndices {
         let mut indices = FormatAttributeIndices::default();
         for (idx, attr) in format.attributes().iter().enumerate() {

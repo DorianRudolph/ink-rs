@@ -64,6 +64,17 @@ static NEXT_VERTEX_BUFFER_UID: AtomicU64 = AtomicU64::new(1);
 const UNIFORM_SLOTS_PER_SLAB: usize = 256;
 const MAX_CACHED_BIND_GROUPS: usize = 4096;
 
+/// Blend mode applied when compositing a stroke onto the render target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StrokeBlendMode {
+    /// Standard premultiplied alpha over-blending (`out = src + dst * (1 - src.a)`).
+    #[default]
+    SourceOver,
+    /// Premultiplied multiply tinting (`out.rgb = dst.rgb * (src.rgb + (1 - src.a))`):
+    /// preserves black PDF text at 100% contrast while tinting white paper like a real highlighter.
+    Multiply,
+}
+
 /// Configuration options for [`RuneStrokeRenderer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuneStrokeRendererOptions {
@@ -314,6 +325,8 @@ pub struct RuneStrokeRenderer {
     bind_group_layout: BindGroupLayout,
     pipeline_normal: RenderPipeline,
     pipeline_discard: Option<RenderPipeline>,
+    pipeline_multiply: RenderPipeline,
+    pipeline_multiply_discard: Option<RenderPipeline>,
     pipeline_clear_stencil: Option<RenderPipeline>,
     _placeholder_texture: Texture,
     placeholder_texture_view: TextureView,
@@ -430,6 +443,25 @@ impl RuneStrokeRenderer {
             write_mask: ColorWrites::ALL,
         })];
 
+        // Premultiplied multiply blending: out.rgb = src.rgb * dst.rgb + dst.rgb * (1 - src.a).
+        let multiply_blend_state = BlendState {
+            color: BlendComponent {
+                src_factor: BlendFactor::Dst,
+                dst_factor: BlendFactor::OneMinusSrcAlpha,
+                operation: BlendOperation::Add,
+            },
+            alpha: BlendComponent {
+                src_factor: BlendFactor::One,
+                dst_factor: BlendFactor::OneMinusSrcAlpha,
+                operation: BlendOperation::Add,
+            },
+        };
+        let multiply_color_targets = [Some(ColorTargetState {
+            format: options.color_format,
+            blend: Some(multiply_blend_state),
+            write_mask: ColorWrites::ALL,
+        })];
+
         let normal_stencil_face = StencilFaceState {
             compare: CompareFunction::Always,
             fail_op: StencilOperation::Keep,
@@ -462,7 +494,7 @@ impl RuneStrokeRenderer {
                 cull_mode: None,
                 ..PrimitiveState::default()
             },
-            depth_stencil: ds_normal,
+            depth_stencil: ds_normal.clone(),
             multisample: MultisampleState {
                 count: effective_sample_count,
                 mask: !0,
@@ -478,7 +510,37 @@ impl RuneStrokeRenderer {
             cache: None,
         });
 
-        let (pipeline_discard, pipeline_clear_stencil) =
+        let pipeline_multiply = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("ink_stroke_pipeline_multiply"),
+            layout: Some(&pipeline_layout),
+            vertex: VertexState {
+                module: &shader_module,
+                entry_point: Some("vertexMainWebGpuAndMetal"),
+                compilation_options: PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: PrimitiveState {
+                topology: PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..PrimitiveState::default()
+            },
+            depth_stencil: ds_normal,
+            multisample: MultisampleState {
+                count: effective_sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            fragment: Some(FragmentState {
+                module: &shader_module,
+                entry_point: Some("fragmentMain"),
+                compilation_options: PipelineCompilationOptions::default(),
+                targets: &multiply_color_targets,
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let (pipeline_discard, pipeline_multiply_discard, pipeline_clear_stencil) =
             if let Some(ds_fmt) = options.depth_stencil_format {
                 let discard_stencil_face = StencilFaceState {
                     compare: CompareFunction::Equal,
@@ -509,7 +571,7 @@ impl RuneStrokeRenderer {
                         cull_mode: None,
                         ..PrimitiveState::default()
                     },
-                    depth_stencil: Some(ds_discard),
+                    depth_stencil: Some(ds_discard.clone()),
                     multisample: MultisampleState {
                         count: effective_sample_count,
                         mask: !0,
@@ -520,6 +582,35 @@ impl RuneStrokeRenderer {
                         entry_point: Some("fragmentMain"),
                         compilation_options: PipelineCompilationOptions::default(),
                         targets: &color_targets,
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                });
+                let multiply_discard = device.create_render_pipeline(&RenderPipelineDescriptor {
+                    label: Some("ink_stroke_pipeline_multiply_discard"),
+                    layout: Some(&pipeline_layout),
+                    vertex: VertexState {
+                        module: &shader_module,
+                        entry_point: Some("vertexMainWebGpuAndMetal"),
+                        compilation_options: PipelineCompilationOptions::default(),
+                        buffers: &[],
+                    },
+                    primitive: PrimitiveState {
+                        topology: PrimitiveTopology::TriangleList,
+                        cull_mode: None,
+                        ..PrimitiveState::default()
+                    },
+                    depth_stencil: Some(ds_discard),
+                    multisample: MultisampleState {
+                        count: effective_sample_count,
+                        mask: !0,
+                        alpha_to_coverage_enabled: false,
+                    },
+                    fragment: Some(FragmentState {
+                        module: &shader_module,
+                        entry_point: Some("fragmentMain"),
+                        compilation_options: PipelineCompilationOptions::default(),
+                        targets: &multiply_color_targets,
                     }),
                     multiview_mask: None,
                     cache: None,
@@ -579,9 +670,9 @@ impl RuneStrokeRenderer {
                     multiview_mask: None,
                     cache: None,
                 });
-                (Some(discard), Some(clear))
+                (Some(discard), Some(multiply_discard), Some(clear))
             } else {
-                (None, None)
+                (None, None, None)
             };
 
         if let Some(err) = internal_scope.pop().into_inner() {
@@ -655,6 +746,8 @@ impl RuneStrokeRenderer {
             bind_group_layout,
             pipeline_normal,
             pipeline_discard,
+            pipeline_multiply,
+            pipeline_multiply_discard,
             pipeline_clear_stencil,
             _placeholder_texture: placeholder_texture,
             placeholder_texture_view,
@@ -863,6 +956,7 @@ impl RuneStrokeRenderer {
             &index_buffer,
             index_stride,
             index_count,
+            StrokeBlendMode::SourceOver,
             render_pass,
         )
     }
@@ -880,6 +974,7 @@ impl RuneStrokeRenderer {
         index_buffer: &Buffer,
         index_stride: usize,
         index_count: u32,
+        blend_mode: StrokeBlendMode,
         render_pass: &mut RenderPass<'_>,
     ) -> Result<(), String> {
         if index_count == 0 {
@@ -981,13 +1076,30 @@ impl RuneStrokeRenderer {
 
         let bind_group = &self.bind_group_cache[&cache_key];
 
-        if paint.self_overlap == SelfOverlap::Discard
-            && let Some(discard_pipeline) = &self.pipeline_discard
-        {
-            render_pass.set_pipeline(discard_pipeline);
-            render_pass.set_stencil_reference(0);
-        } else {
-            render_pass.set_pipeline(&self.pipeline_normal);
+        let use_discard = paint.self_overlap == SelfOverlap::Discard;
+        match (blend_mode, use_discard) {
+            (StrokeBlendMode::SourceOver, true) => {
+                if let Some(discard_pipeline) = &self.pipeline_discard {
+                    render_pass.set_pipeline(discard_pipeline);
+                    render_pass.set_stencil_reference(0);
+                } else {
+                    render_pass.set_pipeline(&self.pipeline_normal);
+                }
+            }
+            (StrokeBlendMode::SourceOver, false) => {
+                render_pass.set_pipeline(&self.pipeline_normal);
+            }
+            (StrokeBlendMode::Multiply, true) => {
+                if let Some(discard_pipeline) = &self.pipeline_multiply_discard {
+                    render_pass.set_pipeline(discard_pipeline);
+                    render_pass.set_stencil_reference(0);
+                } else {
+                    render_pass.set_pipeline(&self.pipeline_multiply);
+                }
+            }
+            (StrokeBlendMode::Multiply, false) => {
+                render_pass.set_pipeline(&self.pipeline_multiply);
+            }
         }
 
         render_pass.set_bind_group(0, bind_group, &[dynamic_offset]);
@@ -1001,7 +1113,7 @@ impl RuneStrokeRenderer {
         Ok(())
     }
 
-    /// Encodes draw calls for an [`InProgressStroke`] into `render_pass`.
+    /// Encodes draw calls for an [`InProgressStroke`] into `render_pass` using `SourceOver` blend.
     pub fn draw_in_progress_stroke(
         &mut self,
         in_progress_stroke: &InProgressStroke,
@@ -1010,12 +1122,66 @@ impl RuneStrokeRenderer {
         render_pass: &mut RenderPass<'_>,
         animator_clock_state: Duration,
     ) -> Result<(), String> {
-        let Some(brush) = in_progress_stroke.brush() else {
+        self.draw_in_progress_stroke_with_blend(
+            in_progress_stroke,
+            object_to_canvas,
+            canvas_to_ndc,
+            StrokeBlendMode::SourceOver,
+            render_pass,
+            animator_clock_state,
+        )
+    }
+
+    /// Encodes draw calls for an [`InProgressStroke`] into `render_pass` with explicit blend mode.
+    pub fn draw_in_progress_stroke_with_blend(
+        &mut self,
+        in_progress_stroke: &InProgressStroke,
+        object_to_canvas: AffineTransform,
+        canvas_to_ndc: AffineTransform,
+        blend_mode: StrokeBlendMode,
+        render_pass: &mut RenderPass<'_>,
+        animator_clock_state: Duration,
+    ) -> Result<(), String> {
+        self.draw_in_progress_stroke_with_options(
+            in_progress_stroke,
+            object_to_canvas,
+            canvas_to_ndc,
+            blend_mode,
+            None,
+            render_pass,
+            animator_clock_state,
+        )
+    }
+
+    /// Encodes draw calls for an [`InProgressStroke`] into `render_pass` with explicit blend mode
+    /// and optional non-destructive brush color override (e.g. for dark-mode contrast adaptation
+    /// without rebuilding stroke geometry).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_in_progress_stroke_with_options(
+        &mut self,
+        in_progress_stroke: &InProgressStroke,
+        object_to_canvas: AffineTransform,
+        canvas_to_ndc: AffineTransform,
+        blend_mode: StrokeBlendMode,
+        color_override: Option<InkColor>,
+        render_pass: &mut RenderPass<'_>,
+        animator_clock_state: Duration,
+    ) -> Result<(), String> {
+        let Some(base_brush) = in_progress_stroke.brush() else {
             return Ok(());
         };
         if in_progress_stroke.input_count() == 0 {
             return Ok(());
         }
+        let overridden_brush;
+        let brush = if let Some(color) = color_override {
+            let mut b = base_brush.clone();
+            b.set_color(color);
+            overridden_brush = b;
+            &overridden_brush
+        } else {
+            base_brush
+        };
 
         let inputs = in_progress_stroke.inputs();
         let first_pos = inputs.get(0).position;
@@ -1096,6 +1262,7 @@ impl RuneStrokeRenderer {
                     &index_buffer,
                     mesh.index_stride(),
                     index_count,
+                    blend_mode,
                     render_pass,
                 )?;
             }
@@ -1103,12 +1270,57 @@ impl RuneStrokeRenderer {
         Ok(())
     }
 
-    /// Encodes draw calls for a finished [`Stroke`] into `render_pass`.
+    /// Encodes draw calls for a finished [`Stroke`] into `render_pass` using `SourceOver` blend.
     pub fn draw_stroke(
         &mut self,
         stroke: &Stroke,
         object_to_canvas: AffineTransform,
         canvas_to_ndc: AffineTransform,
+        render_pass: &mut RenderPass<'_>,
+        animator_clock_state: Duration,
+    ) -> Result<(), String> {
+        self.draw_stroke_with_blend(
+            stroke,
+            object_to_canvas,
+            canvas_to_ndc,
+            StrokeBlendMode::SourceOver,
+            render_pass,
+            animator_clock_state,
+        )
+    }
+
+    /// Encodes draw calls for a finished [`Stroke`] into `render_pass` with explicit blend mode.
+    pub fn draw_stroke_with_blend(
+        &mut self,
+        stroke: &Stroke,
+        object_to_canvas: AffineTransform,
+        canvas_to_ndc: AffineTransform,
+        blend_mode: StrokeBlendMode,
+        render_pass: &mut RenderPass<'_>,
+        animator_clock_state: Duration,
+    ) -> Result<(), String> {
+        self.draw_stroke_with_options(
+            stroke,
+            object_to_canvas,
+            canvas_to_ndc,
+            blend_mode,
+            None,
+            render_pass,
+            animator_clock_state,
+        )
+    }
+
+    /// Encodes draw calls for a finished [`Stroke`] into `render_pass` with explicit blend mode
+    /// and optional non-destructive brush color override (e.g. for dark-mode contrast adaptation
+    /// without re-tessellating or re-uploading vertex buffers).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_stroke_with_options(
+        &mut self,
+        stroke: &Stroke,
+        object_to_canvas: AffineTransform,
+        canvas_to_ndc: AffineTransform,
+        blend_mode: StrokeBlendMode,
+        color_override: Option<InkColor>,
         render_pass: &mut RenderPass<'_>,
         animator_clock_state: Duration,
     ) -> Result<(), String> {
@@ -1122,7 +1334,16 @@ impl RuneStrokeRenderer {
             return Ok(());
         }
 
-        let brush = stroke.brush();
+        let base_brush = stroke.brush();
+        let overridden_brush;
+        let brush = if let Some(color) = color_override {
+            let mut b = base_brush.clone();
+            b.set_color(color);
+            overridden_brush = b;
+            &overridden_brush
+        } else {
+            base_brush
+        };
         let coats = brush.coats();
         let first_pos = inputs.get(0).position;
         let last_pos = inputs.get(inputs.len() - 1).position;
@@ -1160,11 +1381,18 @@ impl RuneStrokeRenderer {
                 plan.paint(),
                 inputs.base_paint_animation_phase(),
             );
+            let is_unpacked = offsets.position_and_opacity_shift.attr_type
+                == ink::rendering::ShaderAttributeType::Float3;
+            let vertex_stride = if is_unpacked {
+                -(format.packed_vertex_stride() as i32)
+            } else {
+                format.packed_vertex_stride() as i32
+            };
             let Some(mut uniforms) = make_coat_uniforms(&CoatUniformParams {
                 brush,
                 paint: plan.paint(),
                 attribute_offsets: &offsets,
-                vertex_stride: format.packed_vertex_stride() as i32,
+                vertex_stride,
                 object_to_ndc_transform: object_to_ndc_mat,
                 object_to_canvas_linear,
                 paint_animation_progress,
@@ -1183,12 +1411,14 @@ impl RuneStrokeRenderer {
                         continue;
                     }
                     let buffers = get_or_create_mesh_buffers(&self.device, &self.queue, mesh);
-                    set_packed_mesh_unpacking_transforms(
-                        mesh,
-                        &attribute_indices,
-                        pass_shader_aa,
-                        &mut uniforms,
-                    );
+                    if !is_unpacked {
+                        set_packed_mesh_unpacking_transforms(
+                            mesh,
+                            &attribute_indices,
+                            pass_shader_aa,
+                            &mut uniforms,
+                        );
+                    }
                     self.encode_mesh_draw(
                         &uniforms,
                         plan.paint(),
@@ -1200,6 +1430,7 @@ impl RuneStrokeRenderer {
                         &buffers.index_buffer,
                         mesh.index_stride() as usize,
                         mesh.triangle_count() * 3,
+                        blend_mode,
                         render_pass,
                     )?;
                 }

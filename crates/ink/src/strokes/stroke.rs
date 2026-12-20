@@ -33,6 +33,7 @@ use super::internal::stroke_vertex::{CustomPackingArray, StrokeVertex};
 struct ShapeGenerationResources {
     input_modeler: StrokeInputModeler,
     builders: Vec<StrokeShapeBuilder>,
+    unpacked_builders: Vec<StrokeShapeBuilder>,
     custom_packing_arrays: Vec<CustomPackingArray>,
 }
 
@@ -63,7 +64,20 @@ impl Stroke {
             brush,
             inputs,
         };
-        stroke.regenerate_shape();
+        stroke.regenerate_shape_with_packing(false);
+        stroke
+    }
+
+    /// Creates a completed [`Stroke`] whose geometry is stored with full `f32` vertex attributes
+    /// instead of 12-bit bounding-box-packed integers, eliminating vertex quantization artifacts
+    /// when zooming far into large infinite-canvas strokes.
+    pub fn new_unpacked(brush: Brush, inputs: StrokeInputBatch) -> Self {
+        let mut stroke = Self {
+            shape: PartitionedMesh::with_empty_groups(brush.coat_count()),
+            brush,
+            inputs,
+        };
+        stroke.regenerate_shape_with_packing(true);
         stroke
     }
 
@@ -175,7 +189,22 @@ impl Stroke {
         true
     }
 
+    fn uses_unpacked_positions(&self) -> bool {
+        self.shape.render_group_count() > 0
+            && self
+                .shape
+                .render_group_format(0)
+                .attributes()
+                .first()
+                .is_some_and(|a| crate::geometry::MeshFormat::is_unpacked_type(a.attr_type))
+    }
+
     fn regenerate_shape(&mut self) {
+        let unpacked = self.uses_unpacked_positions();
+        self.regenerate_shape_with_packing(unpacked);
+    }
+
+    fn regenerate_shape_with_packing(&mut self, unpacked: bool) {
         let coats = self.brush.coats();
         let num_coats = coats.len();
         if num_coats == 0 || self.inputs.is_empty() {
@@ -190,8 +219,18 @@ impl Stroke {
 
         let new_shape = SHAPE_GEN.with(|cell| {
             let mut shape_gen = cell.borrow_mut();
-            while shape_gen.builders.len() < num_coats {
-                shape_gen.builders.push(StrokeShapeBuilder::new());
+            if unpacked {
+                while shape_gen.unpacked_builders.len() < num_coats {
+                    shape_gen
+                        .unpacked_builders
+                        .push(StrokeShapeBuilder::with_format(
+                            StrokeVertex::unpacked_mesh_format(),
+                        ));
+                }
+            } else {
+                while shape_gen.builders.len() < num_coats {
+                    shape_gen.builders.push(StrokeShapeBuilder::new());
+                }
             }
             shape_gen.custom_packing_arrays.clear();
             shape_gen.custom_packing_arrays.reserve(num_coats);
@@ -209,11 +248,17 @@ impl Stroke {
             let ShapeGenerationResources {
                 ref input_modeler,
                 ref mut builders,
+                ref mut unpacked_builders,
                 ref mut custom_packing_arrays,
             } = *shape_gen;
+            let active_builders = if unpacked {
+                unpacked_builders
+            } else {
+                builders
+            };
 
             for (i, coat) in coats.iter().enumerate() {
-                let builder = &mut builders[i];
+                let builder = &mut active_builders[i];
                 builder.start_stroke(coat, brush_size, brush_epsilon, noise_seed);
                 builder.extend_stroke(input_modeler);
                 custom_packing_arrays
@@ -221,12 +266,12 @@ impl Stroke {
             }
 
             let outlines_per_coat: Vec<Vec<&[u32]>> = (0..num_coats)
-                .map(|i| builders[i].outlines())
+                .map(|i| active_builders[i].outlines())
                 .collect();
 
             let mesh_groups: Vec<MutableMeshGroup<'_>> = (0..num_coats)
                 .map(|i| MutableMeshGroup {
-                    mesh: builders[i].mesh(),
+                    mesh: active_builders[i].mesh(),
                     outlines: &outlines_per_coat[i],
                     omit_attributes: &[],
                     packing_params: custom_packing_arrays[i].values(),
